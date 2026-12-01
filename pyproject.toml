@@ -40,6 +40,9 @@ markers = [
     "integration: marks tests as requiring external binaries or heavy file I/O",
 ]
 
+[tool.setuptools]
+py-modules = ["parallel_execution"]
+
 [tool.setuptools.packages.find]
 # Tells the build system to include these specific top-level domains
 include = [
