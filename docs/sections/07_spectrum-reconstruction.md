@@ -1,0 +1,85 @@
+# Deterministic phonon spectrum reconstruction
+
+Use the initialized `TaraSampler` to replay the deterministic part of a vibrational perturbation. Each request supplies one topology and its recorded perturbations. You can reconstruct a subset with a different seed or with `n_samples=0`. The latter disables new stochastic generation and emits the existing zero-sample configuration warning. For joint vibration and diffusion configurations these methods return only the vibrational spectrum.
+
+## Replay a stochastic topology block
+
+```python
+block = ensemble.sampling_blocks[0]
+batch = sampler.reconstruct_batch(
+    boundaries=block.boundaries,
+    spatial_multipliers=block.spatial_multipliers,
+    amplitude_multipliers=block.amplitude_multipliers,
+    batch_size=512,
+)
+```
+
+`SpectrumBatch` exposes a one-dimensional `energy_grid` in eV, a `density` matrix in eV⁻¹ of shape `(n_samples, n_energy)`, and a one-dimensional integer `sample_lengths` array. Use each length to slice the physical support. Extra grid capacity can remain after the longest physical sample, and all density padding is zero.
+
+```python
+global_index = block.start_index
+local_index = global_index - block.start_index
+n = batch.sample_lengths[local_index]
+energy = batch.energy_grid[:n]
+density = batch.density[local_index, :n]
+
+amplitude = block.amplitude_multipliers
+sample = sampler.reconstruct_sample(
+    boundaries=block.boundaries,
+    spatial_multipliers=block.spatial_multipliers[local_index],
+    amplitude_multipliers=None if amplitude is None else amplitude[local_index],
+)
+```
+
+The sample is a `PhononSpectra` containing only its physical support. The stochastic modes integrate each physical density row to unity. Record the mode as `"preview"` for historical preview states, which use scalar operators and preserve their original areas. Preview batches evaluate one row at a time and maintain the supplied row order.
+
+Bounds have shape `(n_domains, 2)` in eV. Reconstruction uses them in the stored order and accepts gaps. Multipliers are dimensionless with one value per domain, or one shared value per row under `random_group`. Coupled stochastic multiplier records use `amplitude_multipliers=None`. Preview states can specify separate amplitude and spatial values even if stochastic generation was configured as coupled.
+
+## Replay physical shifts
+
+```python
+record = ensemble.sample_generation(global_index)
+sample = sampler.reconstruct_sample(
+    boundaries=record.boundaries,
+    energy_shift_mev=record.energy_shift_mev,
+    amplitude_shift_pct=record.amplitude_shift_pct,
+)
+```
+
+A percentage of `5.0` means 5%. An enabled independent perturbation needs its input array. A disabled physical perturbation may be omitted or supplied as zero. With both perturbations enabled, a coupled physical record must correspond to the same multiplier for amplitude and energy. The API raises `ValueError` for invalid representations, domains, shifts, and inactive vibrational sampling. Invalid numerical output raises `RuntimeError`.
+
+## Replay in a fresh process
+
+```bash
+python -m scripts.reconstruct_spectrum_example write graphite-replay.npz
+python -m scripts.reconstruct_spectrum_example read graphite-replay.npz
+```
+
+Persist the standardized reference energy and density as float64 plus `original_starts_at_zero`. Restore them with `PhononSpectra.from_standardized()` to preserve the original arrays and provenance through the sampler initialization. The constructor checks structure and area without repeating low-energy extrapolation or normalization. The deterministic settings to store are the amplitude method, spatial method, shift bounds, origin setting, coupling, correlation layout and evaluation mode. Save each topology's boundaries and the multiplier rows in your format of choice. Store the TARA commit, NumPy, SciPy and Python versions alongside them for reproducibility. Record the seed, original partitioning scheme and sampling design separately when they matter to the scientific provenance.
+
+The original multipliers preserve the stochastic state exactly. Physical shifts can incur roundoff when mapped back to multipliers. Evaluated densities are compared numerically across chunk sizes and fresh sampler initialization. Bitwise equality across runtime versions or architectures is outside the API guarantee.
+
+## Keep large requests bounded
+
+```python
+chunk_size = 512
+amplitude = block.amplitude_multipliers
+for start in range(0, len(block.spatial_multipliers), chunk_size):
+    rows = slice(start, start + chunk_size)
+    batch = sampler.reconstruct_batch(
+        boundaries=block.boundaries,
+        spatial_multipliers=block.spatial_multipliers[rows],
+        amplitude_multipliers=None if amplitude is None else amplitude[rows],
+        batch_size=chunk_size,
+    )
+    # Consume this batch before requesting the next one.
+```
+
+`batch_size` bounds stochastic working chunks. The returned matrix still contains all requested rows. Reuse an initialized sampler across requests to reuse the precise baseline fit and the cached topology-dependent transforms.
+
+Run the standalone benchmark from the repository root. Each invocation reports process peak RSS and median timings for one case.
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m scripts.benchmark_spectrum_reconstruction \
+  --samples 10000 --batch-size 512 --amplitude fast --spatial diffeomorphic
+```

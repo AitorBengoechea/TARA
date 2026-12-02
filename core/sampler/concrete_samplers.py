@@ -2,6 +2,7 @@
 Main orchestration engine for TARA stochastic sampling.
 """
 
+from functools import cached_property
 from typing import List, Sequence, Tuple
 
 import numpy as np
@@ -22,6 +23,10 @@ from core.sampler.diffusion_sampler import DiffusionSampler
 from core.sampler.parameter_space import ParameterSpaceSampler
 from core.sampler.domain_partitioner import DomainPartitioner
 from core.sampler.topology_strategy import get_topology_strategy
+from core.sampler.reconstruction import (
+    _reconstruction_multipliers,
+    _validate_reconstruction_domains,
+)
 
 # Import the mathematical operators
 from core.math_engine.bspline_fit import (
@@ -113,20 +118,61 @@ class VibrationSampler:
         self.config = config
         self.base_spectra = spectra
 
-        # Initialize the stochastic rule engines
-        self.partitioner = DomainPartitioner(self.base_spectra, self.config)
-        self.topology_strategy = get_topology_strategy(
-            self.config,
-            self.partitioner,
-        )
-        self.correlation_engine = get_correlation_strategy(self.config)
-        self.parameter_space = ParameterSpaceSampler(
-            sampling_method=self.config.sampling_method, seed=self.config.random_seed,
-        )
+        if not isinstance(spectra, PhononSpectra):
+            raise ValueError("Vibrational sampling requires a PhononSpectra reference.")
+        self._validate_single_spectrum_layout(spectra.energy_grid, spectra.density_values)
+        area = spectra.integral
+        if not np.isfinite(area) or area <= 0.0:
+            raise ValueError("Reference spectrum must have a finite positive area.")
 
-        # Initialize only the mathematical engines requested by the caller.
         self._initialize_amplitude_engine(amplitude_method)
         self._initialize_spatial_engine(spatial_method)
+
+    @cached_property
+    def partitioner(self) -> DomainPartitioner:
+        """Return the domain partitioner on first use by generation or preview.
+
+        Returns
+        -------
+        DomainPartitioner
+            Partitioner initialized from the reference spectrum.
+        """
+        return DomainPartitioner(self.base_spectra, self.config)
+
+    @cached_property
+    def topology_strategy(self):
+        """Return the stochastic topology planner on first use.
+
+        Returns
+        -------
+        TopologyStrategy
+            Planner selected by the current sampling configuration.
+        """
+        return get_topology_strategy(self.config, self.partitioner)
+
+    @cached_property
+    def correlation_engine(self):
+        """Return the configured correlation strategy on first use.
+
+        Returns
+        -------
+        CorrelationStrategy
+            Strategy that supplies correlated perturbation draws.
+        """
+        return get_correlation_strategy(self.config)
+
+    @cached_property
+    def parameter_space(self) -> ParameterSpaceSampler:
+        """Return the configured parameter design engine on first use.
+
+        Returns
+        -------
+        ParameterSpaceSampler
+            The configured Monte Carlo or Latin hypercube design engine.
+        """
+        return ParameterSpaceSampler(
+            sampling_method=self.config.sampling_method, seed=self.config.random_seed,
+        )
 
     def _initialize_amplitude_engine(self, amplitude_method: str) -> None:
         """
@@ -404,35 +450,108 @@ class VibrationSampler:
         RuntimeError
             If a generated spectrum does not share the canonical grid prefix.
         """
-        spectra = [
-            self._perturb_single_sample_arrays(
-                boundaries=boundaries,
-                spatial_multipliers=spatial[i],
-                amplitude_multipliers=amplitude[i],
-                normalize=False,
+        energy_grid = self.base_spectra.energy_grid.copy()
+        density = np.zeros((len(spatial), self._build_ensemble_capacity_grid().size))
+        sample_lengths = np.empty(len(spatial), dtype=np.int64)
+        domains = [tuple(domain) for domain in boundaries]
+        for i, (spatial_row, amplitude_row) in enumerate(zip(spatial, amplitude)):
+            grid, values = self._perturb_single_sample_arrays(
+                boundaries=domains, spatial_multipliers=spatial_row,
+                amplitude_multipliers=amplitude_row, normalize=False,
             )
-            for i in range(len(spatial))
-        ]
-        energy_grid = max(spectra, key=lambda sample: sample[0].size)[0]
-        density = np.zeros((len(spectra), energy_grid.size), dtype=np.float64)
-        sample_lengths = np.empty(len(spectra), dtype=np.int64)
+            common = min(energy_grid.size, grid.size)
+            if not np.allclose(grid[:common], energy_grid[:common], rtol=1e-10, atol=1e-12):
+                raise RuntimeError(f"Preview {i} does not share the canonical energy-grid prefix.")
+            if grid.size > energy_grid.size:
+                energy_grid = grid
+            if grid.size > density.shape[1]:
+                density = np.pad(density, ((0, 0), (0, grid.size - density.shape[1])))
+            density[i, :grid.size] = values
+            sample_lengths[i] = grid.size
 
-        for i, (sample_grid, sample_density) in enumerate(spectra):
-            n_points = sample_grid.size
-            if not np.allclose(
-                sample_grid, energy_grid[:n_points], rtol=1e-10, atol=1e-12
-            ):
-                raise RuntimeError(
-                    f"Preview {i} does not share the canonical energy-grid prefix."
-                )
-            density[i, :n_points] = sample_density
-            sample_lengths[i] = n_points
+        return SpectrumBatch(energy_grid, density[:, :energy_grid.size], sample_lengths)
 
-        return SpectrumBatch(
-            energy_grid=energy_grid,
-            density=density,
-            sample_lengths=sample_lengths,
+    def _reconstruct(
+        self, *, boundaries, spatial_multipliers, amplitude_multipliers,
+        energy_shift_mev, amplitude_shift_pct, mode, batch_size, rank,
+    ) -> SpectrumBatch:
+        """Validate one topology and evaluate it through the generation operators.
+
+        Parameters
+        ----------
+        boundaries : array_like
+            Recorded energy bounds in eV.
+        spatial_multipliers, amplitude_multipliers : array_like or None
+            Dimensionless perturbation state.
+        energy_shift_mev, amplitude_shift_pct : array_like or None
+            Alternative physical shifts in meV and percent.
+        mode : {"stochastic", "preview"}
+            Select the normalized matrix or unnormalized scalar operators.
+        batch_size : int
+            Largest stochastic matrix chunk.
+        rank : int
+            Required rank of each supplied perturbation array.
+
+        Returns
+        -------
+        SpectrumBatch
+            Validated rows in caller order with their physical support lengths.
+        """
+        if not isinstance(mode, str) or mode not in ("stochastic", "preview"):
+            raise ValueError("mode must be 'stochastic' or 'preview'.")
+        if (
+            isinstance(batch_size, (bool, np.bool_))
+            or not isinstance(batch_size, (int, np.integer))
+            or batch_size <= 0
+        ):
+            raise ValueError("batch_size must be a positive integer.")
+        domains = np.asarray(boundaries)
+        if np.iscomplexobj(domains):
+            raise ValueError("Domain boundaries must contain real values.")
+        domains = domains.astype(np.float64, copy=False)
+        _validate_reconstruction_domains(domains, self.base_spectra.energy_grid, self.spatial_method)
+        spatial, amplitude = _reconstruction_multipliers(
+            self.config, len(domains), mode, rank, spatial_multipliers,
+            amplitude_multipliers, energy_shift_mev, amplitude_shift_pct,
         )
+        if mode == "preview":
+            return self._preview_spectrum_batch(domains, spatial, amplitude)
+        return self._reconstruct_stochastic(domains, spatial, amplitude, int(batch_size))
+
+    def _reconstruct_stochastic(self, domains, spatial, amplitude, batch_size) -> SpectrumBatch:
+        """Evaluate recorded stochastic rows in bounded matrix chunks.
+
+        Parameters
+        ----------
+        domains : numpy.ndarray
+            Shared energy bounds in eV.
+        spatial, amplitude : numpy.ndarray or None
+            Validated full-domain multiplier rows. None for amplitude denotes coupling.
+        batch_size : int
+            Maximum rows per numerical evaluation.
+
+        Returns
+        -------
+        SpectrumBatch
+            Unit-area density rows on the canonical capacity grid.
+        """
+        # A recorded multiplier can exceed one by the provenance tolerance.
+        peak = max(1.0, float(np.max(spatial)))
+        grid = self._build_ensemble_capacity_grid(peak)
+        if len(spatial) <= batch_size:
+            batch = PerturbationBatch(0, len(spatial), domains, spatial, amplitude)
+            return self._perturb_batch_arrays(batch, grid, normalize=True)
+
+        density = np.zeros((len(spatial), grid.size), dtype=np.float64)
+        lengths = np.empty(len(spatial), dtype=np.int64)
+        for start in range(0, len(spatial), batch_size):
+            stop = min(start + batch_size, len(spatial))
+            rows = slice(start, stop)
+            amplitude_rows = None if amplitude is None else amplitude[rows]
+            batch = PerturbationBatch(start, stop, domains, spatial[rows], amplitude_rows)
+            result = self._perturb_batch_arrays(batch, grid, normalize=True)
+            self._store_batch_result(batch, result, grid, density, lengths)
+        return SpectrumBatch(grid, density, lengths)
 
     def generate_ensemble(
         self,
@@ -722,7 +841,7 @@ class VibrationSampler:
             auto_normalize_samples=auto_normalize_samples,
         )
 
-    def _build_ensemble_capacity_grid(self) -> np.ndarray:
+    def _build_ensemble_capacity_grid(self, max_multiplier: float = 1.0) -> np.ndarray:
         """
         Build a conservative shared grid for direct ensemble allocation.
 
@@ -730,6 +849,11 @@ class VibrationSampler:
         the high-energy side. New points use the mean base-grid spacing. The
         configured maximum spatial shift therefore provides an upper bound on
         the number of extra points required by any sample.
+
+        Parameters
+        ----------
+        max_multiplier : float, optional
+            Maximum positive multiplier, allowing for provenance roundoff.
 
         Returns
         -------
@@ -758,7 +882,7 @@ class VibrationSampler:
                 "The baseline spectrum must have a positive mean grid spacing."
             )
 
-        max_extension_eV = self.config.max_energy_shift_mev / 1000.0
+        max_extension_eV = (self.config.max_energy_shift_mev * max_multiplier) / 1000.0
         if max_extension_eV <= 0.0:
             return base_grid.copy()
 
@@ -939,6 +1063,8 @@ class VibrationSampler:
             raise RuntimeError(
                 "Generated batch energy grid must contain at least two points."
             )
+        if not np.all(np.isfinite(x_grid)):
+            raise RuntimeError("Generated batch energy grid contains NaN or infinite values.")
         if np.any(x_grid < 0.0) or np.any(np.diff(x_grid) <= 0.0):
             raise RuntimeError(
                 "Generated batch energy grid must be strictly increasing and "
@@ -1350,6 +1476,107 @@ class TaraSampler:
         if vibration is None:
             raise AttributeError(name)
         return getattr(vibration, name)
+
+    def reconstruct_sample(
+        self, *, boundaries: np.ndarray,
+        spatial_multipliers: np.ndarray | None = None,
+        amplitude_multipliers: np.ndarray | None = None,
+        energy_shift_mev: np.ndarray | None = None,
+        amplitude_shift_pct: np.ndarray | None = None,
+        mode: str = "stochastic",
+    ) -> PhononSpectra:
+        """Replay one vibrational spectrum on its physical support.
+
+        Parameters
+        ----------
+        boundaries : array_like
+            Recorded domains in eV with shape (n_domains, 2).
+        spatial_multipliers, amplitude_multipliers : array_like or None, optional
+            Dimensionless state in [-1, 1], one value per domain, or one
+            value for random-group correlation. For coupled stochastic state,
+            supply spatial_multipliers and leave amplitude_multipliers unset.
+        energy_shift_mev, amplitude_shift_pct : array_like or None, optional
+            Physical shifts in meV and percent, as an alternative to
+            multipliers. A disabled physical shift may be omitted or zero.
+        mode : {"stochastic", "preview"}, optional
+            Replay normalized stochastic samples or unnormalized preview states.
+
+        Returns
+        -------
+        PhononSpectra
+            The reconstructed vibrational spectrum without right-side padding.
+
+        Raises
+        ------
+        ValueError
+            If vibrational sampling is inactive or the recorded inputs are invalid.
+        RuntimeError
+            If the operators produce an invalid spectrum.
+        """
+        if self._vibration_sampler is None:
+            raise ValueError("Reconstruction requires active vibrational perturbations.")
+        batch = self._vibration_sampler._reconstruct(
+            boundaries=boundaries, spatial_multipliers=spatial_multipliers,
+            amplitude_multipliers=amplitude_multipliers, energy_shift_mev=energy_shift_mev,
+            amplitude_shift_pct=amplitude_shift_pct, mode=mode, batch_size=1, rank=1,
+        )
+        length = batch.sample_lengths[0]
+        return PhononSpectra.from_standardized(
+            batch.energy_grid[:length], batch.density[0, :length],
+            original_starts_at_zero=True, normalized=mode == "stochastic",
+        )
+
+    def reconstruct_batch(
+        self, *, boundaries: np.ndarray,
+        spatial_multipliers: np.ndarray | None = None,
+        amplitude_multipliers: np.ndarray | None = None,
+        energy_shift_mev: np.ndarray | None = None,
+        amplitude_shift_pct: np.ndarray | None = None,
+        batch_size: int = 512,
+        mode: str = "stochastic",
+    ) -> SpectrumBatch:
+        """Replay vibrational spectra sharing one recorded domain topology.
+
+        Parameters
+        ----------
+        boundaries : array_like
+            Recorded domains in eV with shape (n_domains, 2). Gaps are allowed.
+        spatial_multipliers, amplitude_multipliers : array_like or None, optional
+            Dimensionless state with shape (n_samples, n_domains), or
+            (n_samples, 1) for random-group correlation. For coupled stochastic
+            state, omit amplitude_multipliers and provide spatial_multipliers.
+        energy_shift_mev, amplitude_shift_pct : array_like or None, optional
+            Physical shifts in meV and percent, following the same row layout.
+            Supply physical shifts or multipliers. A disabled physical shift
+            may be omitted or zero.
+        batch_size : int, optional
+            Maximum number of rows evaluated together by stochastic operators.
+            The output still holds every requested row.
+        mode : {"stochastic", "preview"}, optional
+            Use normalized matrix evaluation by default. Preview uses the
+            original unnormalized scalar operators one row at a time.
+
+        Returns
+        -------
+        SpectrumBatch
+            Shared energy grid in eV, density rows in inverse eV, and
+            physical lengths. Samples retain input order. Joint configurations
+            return the vibrational component only.
+
+        Raises
+        ------
+        ValueError
+            If vibrational sampling is inactive or the recorded inputs are invalid.
+        RuntimeError
+            If the operators produce an invalid spectrum.
+        """
+        if self._vibration_sampler is None:
+            raise ValueError("Reconstruction requires active vibrational perturbations.")
+        return self._vibration_sampler._reconstruct(
+            boundaries=boundaries, spatial_multipliers=spatial_multipliers,
+            amplitude_multipliers=amplitude_multipliers, energy_shift_mev=energy_shift_mev,
+            amplitude_shift_pct=amplitude_shift_pct, mode=mode, batch_size=batch_size, rank=2,
+        )
 
     def generate_preview(self) -> SpectraEnsemble:
         """Return deterministic extrema for the configured vibration bounds.
