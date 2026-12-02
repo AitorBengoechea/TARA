@@ -6,7 +6,6 @@ import sys
 import copy
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 from typing import Optional, Dict, Any
 
 from input_output.leapr.exceptions import LeaprFormatError
@@ -35,6 +34,8 @@ def plot_spectrum(leapr_file: LeaprFile, save_path: Optional[str] = None) -> Non
     if leapr_file.first_positive_spectrum is None:
         print("No spectrum to plot.")
         return
+
+    import matplotlib.pyplot as plt
 
     spectrum = leapr_file.pdos
     plt.plot(spectrum.index, spectrum.values)

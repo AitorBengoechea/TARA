@@ -33,6 +33,8 @@ Unlike standard data perturbation tools, TARA is built to strictly enforce the p
 - **NJOY** for ACE generation. Set `[execution].njoy_executable` in the workflow TOML to an executable name on your PATH or an absolute path. The ACE workflow uses NJOY for the ACE conversion even when NCrystal generates the scattering law.
 
 The Python dependencies are declared in [`pyproject.toml`](pyproject.toml) and installed by pip.
+To use the LEAPR or NCrystal spectrum plotting helpers, install the plotting
+extra with `python -m pip install ".[plot]"` from the repository root.
 
 | Dependency | Requirement |
 | --- | --- |
