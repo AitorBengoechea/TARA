@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tara"
-version = "1.0.1"
+version = "1.1.5"
 description = "Thermal scattering law uncertainty Analysis using RAndom files"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -56,3 +56,15 @@ include = [
 
 [project.scripts]
 tara-update-docs = "application.cli:update_docs"
+
+[tool.bumpversion]
+current_version = "1.1.5"
+commit = false
+tag = false
+push_tag = false
+
+[[tool.bumpversion.files]]
+filename = "pyproject.toml"
+search = '^version = "{current_version}"$'
+replace = 'version = "{new_version}"'
+regex = true
