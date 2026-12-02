@@ -20,6 +20,9 @@ execution and transient resource management.
 
 `NjoyProcessor` owns NJOY subprocess execution and sandbox lifecycle. NJOY deck
 syntax belongs to `processing.deck_builders`.
+The shared executable resolver checks for an executable file before launch.
+`NjoyProcessor` uses the explicit setting first, then `TARA_NJOY_EXEC`, then
+`njoy` on `PATH`. Use the underlying executable path for shell aliases.
 
 ### NCrystal
 
