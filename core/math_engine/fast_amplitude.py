@@ -213,6 +213,9 @@ class FastAmplitudePerturber:
         weights = self._weight_cache.get(key)
         if weights is None:
             weights = self._build_weights(boundaries)
+            # Replay can visit arbitrarily many recorded topologies per sampler.
+            if len(self._weight_cache) >= 64:
+                self._weight_cache.pop(next(iter(self._weight_cache)), None)
             self._weight_cache[key] = weights
         return weights
 
