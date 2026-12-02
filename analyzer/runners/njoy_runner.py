@@ -55,6 +55,33 @@ class NjoyRunner(BaseRunner):
         self.temp_dir = str(self.processor.temp_dir)
         self.endf_parser = EndfParserPy()
 
+    def prepare_analysis(self, runner_kwargs: dict, parser_kwargs: dict) -> dict:
+        """Choose the ENDF sections required by the standard NJOY parser.
+
+        Parameters
+        ----------
+        runner_kwargs : dict
+            Runner options. Set selective_endf=True to enable focused decoding.
+        parser_kwargs : dict
+            Standard NJOY parser observable flags.
+
+        Returns
+        -------
+        dict
+            Runner options for each sample, including the selected sections.
+        """
+        if not runner_kwargs.get("selective_endf", False):
+            return runner_kwargs
+        from analyzer.parsers.base_tsl_parser import BaseTslParser
+
+        sections = [(7, 2)]  # Elastic scattering interpretation uses LTHR.
+        wants_kernel = parser_kwargs.get("calc_sab", False) or any(
+            BaseTslParser._requested_outputs(parser_kwargs).values()
+        )
+        if wants_kernel:
+            sections.append((7, 4))
+        return {**runner_kwargs, "_leapr_sections": tuple(sections)}
+
     def execute(
         self,
         sample_index: int,
@@ -97,9 +124,13 @@ class NjoyRunner(BaseRunner):
         ) as execution:
             # Read both tapes while the Processing context still owns the temporary
             # files.
-            leapr_tree = self.endf_parser.parsefile(
-                str(execution.tape_path("tape24"))
-            )
+            sections = kwargs.get("_leapr_sections")
+            selection = {} if sections is None else {"include": sections}
+            leapr_tree = self.endf_parser.parsefile(str(execution.tape_path("tape24")), **selection)
+            if sections is not None:
+                # The parser can return unselected sections as lists of raw ENDF lines.
+                thermal = leapr_tree.get(7, {})
+                leapr_tree = {7: {mt: thermal[mt] for _, mt in sections if mt in thermal}}
 
             thermr_tree = None
             # An absent THERMR tape leaves the LEAPR scattering law available for

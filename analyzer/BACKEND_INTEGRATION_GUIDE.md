@@ -214,3 +214,31 @@ fabricating zeros on the source grid.
 
 No MF7 or ACE capability is enabled by this change. Existing export guards stay
 in force.
+
+### Bound ensemble analysis memory
+
+```python
+analyzer.compute(n_jobs=2, max_in_flight=4, retain_raw=False)
+result = analyzer.extract(["thermo", "xs_total"])
+```
+
+With `retain_raw=False`, workers keep differential arrays only during
+evaluation and return the integral fields needed for aggregate tables.
+Standard aggregate outputs, original sample indices, per-sample provenance
+and the separate reference remain available. This mode does not retain
+individual stochastic `PhysicsData`. Use the default `retain_raw=True` when
+you need individual kernels, dynamic structure factors, or cached
+`reduce()`. Cached reduction picks a new alignment grid for the selected
+samples, so aggregate tables alone are insufficient to reproduce it.
+
+Set parser calculation flags for the observables you need. The scheduling
+window bounds queued work, while output tables still scale with the number
+of requested samples and grid points.
+
+When using the built-in `NjoyParser`, pass
+`runner_kwargs={"selective_endf": True}` to `compute()` to decode only the
+LEAPR sections used by the requested observables. For cross sections this
+retains MF7/MT2 elastic metadata and leaves MF7/MT4 undecoded. Kernel and
+distribution requests also decode MF7/MT4. Custom parsers should continue
+using the full tape unless they share these section requirements. Processing
+still validates the complete ENDF tape before publishing an MF7 result.

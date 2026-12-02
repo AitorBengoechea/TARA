@@ -31,15 +31,18 @@ class NcrystalBatchOrchestrator:
     Manages the parallel conversion of a TARA ensemble into ENDF tapes via ncmat2endf.
     """
 
-    def __init__(self, n_jobs: int = -1):
+    def __init__(self, n_jobs: int = -1, *, max_in_flight: int | None = None):
         """Initialize the NCrystal batch runner and its ENDF validator.
 
         Parameters
         ----------
         n_jobs : int, default=-1
             Requested worker count.
+        max_in_flight : int or None, optional
+            Maximum submitted jobs in each scheduling window.
         """
         self.n_jobs = n_jobs
+        self._dispatch_limits = {} if max_in_flight is None else {"max_in_flight": max_in_flight}
         self.validator = EndfValidator()
 
     def generate_ensemble_sab_tapes(
@@ -128,7 +131,7 @@ class NcrystalBatchOrchestrator:
                 elastic_mode=elastic_mode,
                 include_reference=include_reference,
             ),
-            n_jobs=self.n_jobs,
+            n_jobs=self.n_jobs, **self._dispatch_limits,
         )
 
         self._raise_invalid_solid_batch(results, ensemble, include_reference)
@@ -220,11 +223,17 @@ class NcrystalBatchOrchestrator:
         )
 
         if options.get("capture_library") is not None:
-            results = run_parallel(generate_liquid_tape, self._liquid_capture_calls(base_calls, options), n_jobs=self.n_jobs)
+            results = run_parallel(
+                generate_liquid_tape, self._liquid_capture_calls(base_calls, options),
+                n_jobs=self.n_jobs, **self._dispatch_limits,
+            )
         else:
             with tempfile.TemporaryDirectory(prefix="tara_liquid_capture_") as build_dir:
                 options["capture_library"] = str(build_capture_library(build_dir))
-                results = run_parallel(generate_liquid_tape, self._liquid_capture_calls(base_calls, options), n_jobs=self.n_jobs)
+                results = run_parallel(
+                    generate_liquid_tape, self._liquid_capture_calls(base_calls, options),
+                    n_jobs=self.n_jobs, **self._dispatch_limits,
+                )
         failures = [(sid, error) for sid, path, error in results if path is None]
         if failures:
             raise RuntimeError(f"Liquid MF7 generation failed: {failures}")
@@ -501,7 +510,7 @@ class NcrystalBatchOrchestrator:
                 ((sample_id, spectra, config, str(out_dir_path / f"{sample_id}_sab.endf")), {})
                 for sample_id, spectra in spectra_ensemble.items()
             ),
-            n_jobs=self.n_jobs,
+            n_jobs=self.n_jobs, **self._dispatch_limits,
         )
 
         successful_tapes = {sid: path for sid, path in results if path is not None}

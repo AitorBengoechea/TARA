@@ -40,7 +40,7 @@ jobs:
 
   notebooks:
     name: Notebooks (${{ matrix.label }})
-    needs: runtime
+    needs: [runtime, pytest]
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.runtime.outputs.image }}

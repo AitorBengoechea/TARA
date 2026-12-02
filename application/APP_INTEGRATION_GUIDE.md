@@ -67,7 +67,7 @@ material by executing NCrystal. It is intentionally cheaper than a real run.
 | `[material]` | Material inputs, atom label/elastic mode (NCrystal), shared temperature |
 | `[output]` | Run folder containing `endf/`, `ace/`, and provenance |
 | `[ensemble]` | Sample count, reference inclusion, RNG seed, sampling batch size |
-| `[execution]` | Worker request and NJOY executable |
+| `[execution]` | Worker request, optional `max_in_flight` scheduling window, and NJOY executable |
 | `[sampling]` | `TaraConfig`, sampler algorithm and normalization controls |
 | `[ace]` | NJOY THERMR/ACER controls and optional XSDIR files |
 

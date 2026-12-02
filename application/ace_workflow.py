@@ -147,6 +147,23 @@ def _validate_sample_ensemble(samples: Any, ensemble: dict) -> None:
         )
 
 
+def _execution_limits(config: AceApplicationConfig) -> dict[str, int]:
+    """Collect configured application limits for a Processing orchestrator.
+
+    Parameters
+    ----------
+    config : AceApplicationConfig
+        Validated workflow configuration.
+
+    Returns
+    -------
+    dict of str to int
+        Worker count and optional dispatch window.
+    """
+    execution = config.section("execution")
+    return {key: execution[key] for key in ("n_jobs", "max_in_flight") if key in execution}
+
+
 def _ncrystal_tapes(
     config: AceApplicationConfig, ensemble: Any, template: Path, endf_dir: Path
 ) -> dict[str, str]:
@@ -172,8 +189,7 @@ def _ncrystal_tapes(
 
     material = config.section('material')
     temperature = material['temperature_k']
-    n_jobs = config.section('execution')['n_jobs']
-    orchestrator = NcrystalBatchOrchestrator(n_jobs=n_jobs)
+    orchestrator = NcrystalBatchOrchestrator(**_execution_limits(config))
     return orchestrator.generate_ensemble_sab_tapes(
         ensemble=ensemble, output_dir=str(endf_dir),
         base_ncmat_file=str(template), temperature=temperature,
@@ -234,11 +250,10 @@ def _process_njoy(config: AceApplicationConfig, endf_dir: Path, njoy: Path):
     template, pdos = load_file_object(filepath=source)
     material = config.section('material')
     samples = _sample_leapr_material(config, source, material, template, pdos)
-    execution = config.section('execution')
     # Preserve the original call signature for legacy solid configurations.
     state_options = {'material_state': material['state']} if 'state' in material else {}
     orchestrator = NjoyBatchOrchestrator(
-        njoy_exec=str(njoy), n_jobs=execution['n_jobs'],
+        njoy_exec=str(njoy), **_execution_limits(config),
     )
     tapes = orchestrator.generate_ensemble_sab_tapes(
         ensemble=samples, output_dir=str(endf_dir),
@@ -621,7 +636,7 @@ def _convert_ace_batch(
         **_ace_reaction_overrides(material, opts),
     )
     pipeline = UniversalAcePipeline(
-        njoy_exec=str(njoy), n_jobs=config.section('execution')['n_jobs'],
+        njoy_exec=str(njoy), **_execution_limits(config),
     )
     return pipeline.run(
         sab_tapes=tapes, output_dir=str(output / 'ace'),

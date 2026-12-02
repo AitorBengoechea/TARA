@@ -39,7 +39,7 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "batch_size": int,
         "sampling_method": str,
     },
-    "execution": {"n_jobs": int, "njoy_executable": str},
+    "execution": {"n_jobs": int, "njoy_executable": str, "max_in_flight": int},
     "sampling": {
         "max_energy_shift_mev": float,
         "max_amplitude_shift_pct": float,
@@ -486,6 +486,8 @@ def _validate_execution_controls(sections: dict[str, dict[str, Any]]) -> None:
         raise ApplicationConfigError("[ensemble].random_seed must be in [0, 2**32).")
     if sections["execution"]["n_jobs"] == 0 or sections["execution"]["n_jobs"] < -1:
         raise ApplicationConfigError("[execution].n_jobs must be -1 or a positive integer.")
+    if sections["execution"].get("max_in_flight", 1) <= 0:
+        raise ApplicationConfigError("[execution].max_in_flight must be positive.")
     if sections["ace"]["nbin"] <= 0:
         raise ApplicationConfigError("[ace].nbin must be positive.")
     if not sections["ace"]["suffix"].strip():
