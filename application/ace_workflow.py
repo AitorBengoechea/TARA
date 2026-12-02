@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -16,32 +15,7 @@ from typing import Any
 
 from common.validation import require_existing_file
 from application.configuration import AceApplicationConfig, ApplicationConfigError
-
-
-def _executable(name: str) -> Path:
-    """Resolve an NJOY executable by explicit path or by executable name.
-
-    Parameters
-    ----------
-    name : str
-        Name or path of the required NJOY executable.
-
-    Returns
-    -------
-    Path
-        Resolved executable path.
-    """
-    candidate = Path(name).expanduser()
-    if candidate.is_absolute() or candidate.parent != Path('.'):
-        result = candidate.resolve()
-    else:
-        resolved = shutil.which(name)
-        if resolved is None:
-            raise FileNotFoundError(f"NJOY executable '{name}' not found on PATH.")
-        result = Path(resolved).resolve()
-    if not result.is_file() or not os.access(result, os.X_OK):
-        raise FileNotFoundError(f"NJOY executable does not exist or is not executable: {result}")
-    return result
+from processing.backends.njoy_executable import resolve_njoy_executable
 
 
 def _existing_input(path: Path, label: str) -> Path:
@@ -385,7 +359,7 @@ def validate_ace_inputs(config: AceApplicationConfig) -> None:
         Parsed, validated ACE application settings.
     """
     _existing_input(config.path('material', 'base_endf_file'), 'neutron ENDF')
-    _executable(config.section('execution')['njoy_executable'])
+    resolve_njoy_executable(config.section('execution')['njoy_executable'])
     if config.backend == 'njoy':
         _existing_input(config.path('material', 'leapr_file'), 'LEAPR material')
     elif 'ncmat_file' in config.section('material'):
@@ -585,7 +559,7 @@ def run_ace_workflow(config: AceApplicationConfig) -> dict[str, str]:
     material = config.section('material')
     validate_ace_inputs(config)
     base_endf = config.path('material', 'base_endf_file')
-    njoy = _executable(config.section('execution')['njoy_executable'])
+    njoy = resolve_njoy_executable(config.section('execution')['njoy_executable'])
     output = config.path('output', 'directory')
     # Invalidate prior provenance before any artifacts can be overwritten.
     (output / 'run_manifest.json').unlink(missing_ok=True)

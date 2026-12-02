@@ -1,4 +1,5 @@
 from pathlib import Path
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,6 +21,7 @@ def _processor(tmp_path):
     """
     dummy_exec = tmp_path / "dummy_njoy"
     dummy_exec.touch()
+    dummy_exec.chmod(0o700)
     return NjoyProcessor(njoy_exec=str(dummy_exec), temp_dir=str(tmp_path))
 
 
@@ -61,6 +63,45 @@ def test_njoy_processor_initialization_rejects_missing_executable():
     # Confirm that invalid inputs trigger the documented failure path.
     with pytest.raises(FileNotFoundError, match="NJOY executable not found"):
         NjoyProcessor(njoy_exec="/fake/path/to/njoy")
+
+
+def test_njoy_processor_rejects_non_executable_file(tmp_path):
+    """Reject an existing file without execute permission at initialization.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary directory for the non-executable file.
+    """
+    candidate = tmp_path / "njoy"
+    candidate.touch()
+    candidate.chmod(0o600)
+    with pytest.raises(FileNotFoundError, match="not executable"):
+        NjoyProcessor(njoy_exec=str(candidate))
+
+
+@pytest.mark.parametrize("selection", ["explicit", "environment", "default"])
+def test_njoy_processor_resolves_path_command(selection, monkeypatch, tmp_path):
+    """Resolve a PATH executable for each supported selection source.
+
+    Parameters
+    ----------
+    selection : str
+        Source of the executable name.
+    monkeypatch : pytest.MonkeyPatch
+        Environment override fixture.
+    tmp_path : pathlib.Path
+        Temporary directory to use as PATH.
+    """
+    executable = tmp_path / "njoy"
+    executable.symlink_to(sys.executable)
+    monkeypatch.chdir(tmp_path.parent)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("TARA_NJOY_EXEC", raising=False)
+    if selection == "environment":
+        monkeypatch.setenv("TARA_NJOY_EXEC", "njoy")
+    processor = NjoyProcessor(njoy_exec="njoy" if selection == "explicit" else None)
+    assert processor.njoy_exec == str(executable.resolve())
 
 
 @patch("processing.backends.njoy_processor.subprocess.Popen")
