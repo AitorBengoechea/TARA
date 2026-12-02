@@ -1,14 +1,12 @@
+import os
 from pathlib import Path
+import shutil
 import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from processing.backends.njoy_processor import NjoyProcessor
-
-
-EXPECTED_NJOY_PATH = "/usr/local/bin/njoy"
-HAS_NJOY = Path(EXPECTED_NJOY_PATH).is_file()
 
 
 def _processor(tmp_path):
@@ -180,26 +178,24 @@ def test_njoy_processor_failure_handling(mock_popen, tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not HAS_NJOY, reason="Real NJOY executable not found (run inside Docker).")
 def test_njoy_processor_real_integration(tmp_path):
+    """Run a complete LEAPR fixture and verify persistent ENDF output.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary workspace for NJOY and its exported tape.
     """
-    Integration test verifying genuine persistent LEAPR execution through NjoyProcessor.
-    """
-    processor = NjoyProcessor(njoy_exec=EXPECTED_NJOY_PATH, temp_dir=str(tmp_path))
-    minimal_deck = """leapr
--24
-1 1 0
-1.0 0.0253 1 296.0
-1 1
-0.1
-0.1
-0.1
-0.1
-stop
-"""
+    executable = os.environ.get("TARA_NJOY_EXEC") or shutil.which("njoy")
+    if executable is None:
+        pytest.skip("Set TARA_NJOY_EXEC or install NJOY on PATH.")
+
+    processor = NjoyProcessor(njoy_exec=executable, temp_dir=str(tmp_path))
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "input_2.leapr"
+    deck = fixture.read_text(encoding="ascii")
     out_file = tmp_path / "real_sab.endf"
 
-    processor.execute_leapr(leapr_deck=minimal_deck, output_endf_path=str(out_file))
+    processor.execute_leapr(leapr_deck=deck, output_endf_path=str(out_file))
 
     assert out_file.exists()
     assert out_file.stat().st_size > 0
