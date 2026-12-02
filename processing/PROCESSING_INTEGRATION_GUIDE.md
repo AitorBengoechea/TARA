@@ -120,3 +120,18 @@ and [ACE pipeline tests](../tests/test_processing/test_ace_pipeline.py).
 File validation and successful processing establish the software handoff.
 Comparisons with native kernels and transport checks establish the physical
 scope of an evaluation.
+
+### Bound backend concurrency
+
+Set `n_jobs` to cap active Python workers. Each worker may also launch a native
+NJOY or NCrystal subprocess. To bound queued sample inputs, supply
+`max_in_flight` to either batch orchestrator or the ACE pipeline. Application
+TOML accepts the same setting as `[execution].max_in_flight`. The limit caps
+the size of each group submitted to the shared executor. Pick the worker count
+using peak memory for the worker and its children. The window does not impose
+a byte limit, and smaller groups can lose throughput when runtimes vary.
+Results remain in input order.
+
+NJOY LEAPR workers reuse one parsed template while its file identity and
+timestamps match. The existing serializers create isolated sample-specific
+writer copies. Parsed template reuse applies to LEAPR deck preparation.

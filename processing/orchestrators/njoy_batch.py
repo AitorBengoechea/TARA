@@ -2,6 +2,7 @@
 Batch orchestrator for high-throughput NJOY processing.
 Manages the two-phase pipeline: Spectra -> ENDF (MF7), and ENDF -> ACE.
 """
+from functools import lru_cache
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,12 +29,50 @@ from input_output.leapr.temperature import resolve_leapr_temperature
 logger = logging.getLogger(__name__)
 
 
+@lru_cache(maxsize=1)
+def _parse_template(path: Path, revision: tuple[int, ...]) -> LeaprFile:
+    """Reuse the read-only LEAPR template for the current worker.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        Resolved source LEAPR file.
+    revision : tuple of int
+        File identity and timestamps used to invalidate a stale cache entry.
+
+    Returns
+    -------
+    LeaprFile
+        Parsed template. The serializers prepare sample-specific writer copies.
+    """
+    return LeaprFile.from_file(str(path))
+
+
+def _load_template(filename: str | Path) -> LeaprFile:
+    """Load a LEAPR template and detect replacement or in-place edits.
+
+    Parameters
+    ----------
+    filename : str or pathlib.Path
+        Source LEAPR file.
+
+    Returns
+    -------
+    LeaprFile
+        Current parsed template for the resolved source path.
+    """
+    path = Path(filename).resolve()
+    stat = path.stat()
+    revision = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return _parse_template(path, revision)
+
+
 class NjoyBatchOrchestrator:
     """
     Manages the parallel conversion of a TARA ensemble into ENDF and ACE libraries.
     """
 
-    def __init__(self, njoy_exec: str, n_jobs: int = -1):
+    def __init__(self, njoy_exec: str, n_jobs: int = -1, *, max_in_flight: int | None = None):
         """Initialize the NJOY batch runner and its ENDF validator.
 
         Parameters
@@ -42,9 +81,12 @@ class NjoyBatchOrchestrator:
             Path or name of the NJOY executable.
         n_jobs : int, default=-1
             Requested worker count.
+        max_in_flight : int or None, optional
+            Maximum submitted jobs in each scheduling window.
         """
         self.njoy_exec = njoy_exec
         self.n_jobs = n_jobs
+        self._dispatch_limits = {} if max_in_flight is None else {"max_in_flight": max_in_flight}
         self.validator = EndfValidator()
 
 
@@ -118,7 +160,7 @@ class NjoyBatchOrchestrator:
         template_path = Path(base_leapr_file).resolve()
         require_existing_file(template_path, message=f"LEAPR template not found: {template_path}")
 
-        template = LeaprFile.from_file(str(template_path))
+        template = _load_template(template_path)
         output_temperature = self._resolve_batch_temperature(template, temperature, material_state, ensemble)
 
         out_dir = Path(output_dir)
@@ -130,7 +172,7 @@ class NjoyBatchOrchestrator:
                 ensemble, template_path, out_dir, output_temperature,
                 material_state=material_state, export_full_spectra=export_full_spectra,
             ),
-            n_jobs=self.n_jobs,
+            n_jobs=self.n_jobs, **self._dispatch_limits,
         )
         self._raise_invalid_leapr_batch(results, len(ensemble) + 1)
 
@@ -345,7 +387,7 @@ class NjoyBatchOrchestrator:
             # Never accept a valid-looking output left by an earlier run.
             target.unlink(missing_ok=True)
 
-            template = LeaprFile.from_file(base_leapr_file)
+            template = _load_template(base_leapr_file)
             if isinstance(spectrum, MaterialScatteringModel):
                 module_text = serialize_leapr_material(
                     leapr_file=template, model=spectrum, temperature=temperature,
@@ -408,7 +450,7 @@ class NjoyBatchOrchestrator:
                 ((sample_id, spectra, config, str(out_dir_path / f"{sample_id}_sab.endf")), {})
                 for sample_id, spectra in spectra_ensemble.items()
             ),
-            n_jobs=self.n_jobs,
+            n_jobs=self.n_jobs, **self._dispatch_limits,
         )
 
         successful_tapes = {sid: path for sid, path in results if path is not None}
@@ -523,7 +565,7 @@ class NjoyBatchOrchestrator:
                  worker_options.copy())
                 for sample_id, sab_path in sab_endf_files.items()
             ),
-            n_jobs=self.n_jobs,
+            n_jobs=self.n_jobs, **self._dispatch_limits,
         )
 
         successful_aces = {sid: path for sid, path in results if path is not None}
