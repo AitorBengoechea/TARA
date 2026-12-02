@@ -10,6 +10,8 @@ FROM python:3.13-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ libgfortran5 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=njoy-build /tmp/njoy-build/njoy /usr/local/bin/njoy
+COPY --from=njoy-build /tmp/njoy-build/libnjoy.so /usr/local/lib/
+RUN ldconfig
 ENV NJOY_EXEC=/usr/local/bin/njoy TARA_NJOY_EXEC=/usr/local/bin/njoy MPLBACKEND=Agg
 COPY pyproject.toml /tmp/tara-ci-pyproject.toml
 # Install the declared dependencies without installing a copy of TARA.
