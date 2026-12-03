@@ -76,6 +76,37 @@ selection needs component scattering, the public runner prepares the existing
 capture adapter before workers start. Set `calc_thermodynamics=False` in parser
 options when a study needs cross sections without thermodynamic observables.
 
+### Batch thermodynamics for vibrational spectra
+
+`calculate_thermodynamic_batch` in `analyzer.physics.thermodynamics` accepts
+a shared energy grid in eV, a VDOS matrix in inverse eV, and the physical
+point count for each row. Each row is integrated over its own physical
+support using the actual energy coordinates. Positive-origin grids use
+the Analyzer's quadratic Debye continuation. The density scale and scalar
+kernel conventions are preserved, including the zero-temperature limits.
+
+```python
+from analyzer.physics.thermodynamics import calculate_thermodynamic_batch
+
+values = calculate_thermodynamic_batch(
+    batch.energy_grid, batch.density, batch.sample_lengths, temperature_k=293.6,
+)
+```
+
+The default columns, in order, are `zero_point_energy`, `moment_-2`,
+`moment_-1`, `moment_1`, `moment_2`, `log_moment`, `cv`, `entropy`,
+`internal_energy`, and `msd`. Pass `properties` to choose column names
+and order. `free_energy` and effective temperature (`teff`) are also
+available. `mass_amu` defaults to 1 and scales MSD.
+
+When consuming repeated `SpectrumBatch` callbacks on the same grid, create
+one `ThermodynamicBatchCalculator(energy_grid, temperature_k, mass_amu,
+properties)` for that grid and call `calculator.evaluate(batch.density,
+batch.sample_lengths)` for each callback. Output rows follow input sample
+order. Use the callback's start index to place them in the ensemble.
+Coordinate the Numba thread limit with any outer process pool so that both
+layers fit within the available CPUs.
+
 ## 4. Step 3: The Parser (Extraction Adapter)
 
 **Goal:** Extract data from the Engine and funnel it into the universal mathematical schemas.
