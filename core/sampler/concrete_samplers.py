@@ -1113,30 +1113,16 @@ class VibrationSampler:
         numpy.ndarray
             Trapezoidal integral of each density row.
         """
-        # Enforce the storage invariant explicitly: columns outside each row's
-        # physical support are zero padding and must never affect normalization.
-        columns = np.arange(x_grid.size)[None, :]
-        density[columns >= sample_lengths[:, None]] = 0.0
+        padding = np.arange(x_grid.size)[None, :] >= sample_lengths[:, None]
+        density[padding] = 0.0
 
-        # Vectorized trapezoidal integration with a per-row support mask avoids
-        # calling ``np.trapezoid`` once per sample while preserving exact
-        # physical integration limits for shorter right-padded spectra.
-        dx = np.diff(x_grid)
-        interval_areas = (
-            0.5
-            * (density[:, :-1] + density[:, 1:])
-            * dx[None, :]
-        )
-        interval_mask = (
-            np.arange(dx.size)[None, :]
-            < (sample_lengths - 1)[:, None]
-        )
-        areas = np.sum(
-            interval_areas * interval_mask,
-            axis=1,
-        )
-
-        return areas
+        interval_areas = density[:, :-1] + density[:, 1:]
+        # Exclude intervals with a padded right endpoint, including the first
+        # interval past the physical support where the left density can be nonzero.
+        interval_areas[padding[:, 1:]] = 0.0
+        interval_areas *= 0.5
+        interval_areas *= np.diff(x_grid)
+        return np.sum(interval_areas, axis=1)
 
     def _perturb_single_sample_arrays(
         self,

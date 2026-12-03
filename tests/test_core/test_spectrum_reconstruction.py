@@ -11,7 +11,8 @@ import pytest
 
 from core.config import TaraConfig
 from core.data.input_pdos import PhononSpectra, PhononSpectraError
-from core.sampler.concrete_samplers import TaraSampler
+from core.data.spectra_batch import SpectrumBatch
+from core.sampler.concrete_samplers import TaraSampler, VibrationSampler
 from input_output.factory import load_file_object
 
 
@@ -400,3 +401,26 @@ def test_standardized_constructor_owns_exact_arrays(reference):
     with pytest.raises(PhononSpectraError, match="unit area"):
         PhononSpectra.from_standardized(restored.energy_grid, 2 * restored.density_values,
                                        original_starts_at_zero=False)
+
+
+def test_normalization_excludes_first_interval_past_sample_support():
+    """Normalize each physical row and discard the padded boundary trapezoid."""
+    energy = np.array([0.0, 0.125, 0.25, 0.5, 1.0])
+    density = np.array([
+        [0.0, 4.0, 20.0, 30.0, 40.0],
+        [0.0, 2.0, 4.0, 8.0, 50.0],
+        [0.0, 1.0, 2.0, 0.0, 1.0],
+    ])
+    lengths = np.array([2, 4, 5], dtype=np.int64)
+    expected = np.zeros_like(density)
+    for row, count in enumerate(lengths):
+        physical = density[row, :count]
+        expected[row, :count] = physical / np.trapezoid(physical, energy[:count])
+
+    normalized = VibrationSampler._validate_generated_batch(
+        SpectrumBatch(energy, density, lengths), normalize=True,
+    )
+
+    np.testing.assert_array_equal(normalized.energy_grid, energy)
+    np.testing.assert_array_equal(normalized.sample_lengths, lengths)
+    np.testing.assert_array_equal(normalized.density, expected)
