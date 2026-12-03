@@ -35,6 +35,25 @@ The sample is a `PhononSpectra` containing only its physical support. The stocha
 
 Bounds have shape `(n_domains, 2)` in eV. Reconstruction uses them in the stored order and accepts gaps. Multipliers are dimensionless with one value per domain, or one shared value per row under `random_group`. Coupled stochastic multiplier records use `amplitude_multipliers=None`. Preview states can specify separate amplitude and spatial values even if stochastic generation was configured as coupled.
 
+## Replay one spectrum as arrays
+
+Use `reconstruct_sample_arrays()` when you need only the energy and density
+values. It takes the same inputs as `reconstruct_sample()` and returns two
+one-dimensional float64 arrays trimmed to the physical support, in eV and
+eV⁻¹. It uses the same stochastic or preview operators and avoids building a
+`PhononSpectra` object.
+
+```python
+energy, density = sampler.reconstruct_sample_arrays(
+    boundaries=block.boundaries,
+    spatial_multipliers=block.spatial_multipliers[local_index],
+    amplitude_multipliers=None if amplitude is None else amplitude[local_index],
+)
+```
+
+Use `reconstruct_sample()` when a downstream API expects a `PhononSpectra`.
+For multiple rows that share a topology, use `reconstruct_batch()`.
+
 ## Replay physical shifts
 
 ```python

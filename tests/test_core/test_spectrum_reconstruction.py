@@ -102,7 +102,11 @@ def test_shared_numerical_path(reference, config, amplitude, spatial, freeze):
         assert_rows(sampler.reconstruct_batch(**multiplier_args(block), batch_size=size),
                     ensemble, range(len(ensemble)))
     for index in (0, 3, 14):
-        result = sampler.reconstruct_sample(**multiplier_args(block, index))
+        args = multiplier_args(block, index)
+        result = sampler.reconstruct_sample(**args)
+        energy, density = sampler.reconstruct_sample_arrays(**args)
+        np.testing.assert_array_equal(energy, result.energy_grid)
+        np.testing.assert_array_equal(density, result.density_values)
         np.testing.assert_allclose(result.density_values, ensemble[index].density_values,
                                    rtol=1e-12, atol=1e-12)
         np.testing.assert_array_equal(result.energy_grid, ensemble[index].energy_grid)
@@ -213,7 +217,11 @@ def test_preview_preserves_scalar_states(reference, config, spatial, bounds):
                                               batch_size=1),
                     preview, range(len(preview)), normalized=False)
         expected = preview.sample(0)
-    actual = sampler.reconstruct_sample(**multiplier_args(block, 0), mode="preview")
+    args = multiplier_args(block, 0)
+    actual = sampler.reconstruct_sample(**args, mode="preview")
+    energy, density = sampler.reconstruct_sample_arrays(**args, mode="preview")
+    np.testing.assert_array_equal(energy, actual.energy_grid)
+    np.testing.assert_array_equal(density, actual.density_values)
     assert actual.integral == expected.integral
     np.testing.assert_array_equal(actual.energy_grid, expected.energy_grid)
 
@@ -424,3 +432,27 @@ def test_normalization_excludes_first_interval_past_sample_support():
     np.testing.assert_array_equal(normalized.energy_grid, energy)
     np.testing.assert_array_equal(normalized.sample_lengths, lengths)
     np.testing.assert_array_equal(normalized.density, expected)
+
+
+def test_single_sample_arrays_are_independent_of_reference_and_other_calls(reference, config):
+    """Replay physical shifts without changing the saved reference or later outputs."""
+    sampler = TaraSampler(config, reference)
+    ref_energy = reference.energy_grid.copy()
+    ref_density = reference.density_values.copy()
+    args = dict(boundaries=config.manual_energy_ranges,
+                energy_shift_mev=np.array([0.0, 0.0]),
+                amplitude_shift_pct=np.array([1.0, -1.0]))
+    expected = sampler.reconstruct_sample(**args)
+    energy, density = sampler.reconstruct_sample_arrays(**args)
+
+    assert energy.dtype == density.dtype == np.float64
+    np.testing.assert_array_equal(energy, expected.energy_grid)
+    np.testing.assert_array_equal(density, expected.density_values)
+    energy[:] = -1.0
+    density[:] = 0.0
+
+    replay_energy, replay_density = sampler.reconstruct_sample_arrays(**args)
+    np.testing.assert_array_equal(replay_energy, expected.energy_grid)
+    np.testing.assert_array_equal(replay_density, expected.density_values)
+    np.testing.assert_array_equal(reference.energy_grid, ref_energy)
+    np.testing.assert_array_equal(reference.density_values, ref_density)

@@ -1499,6 +1499,58 @@ class TaraSampler:
         RuntimeError
             If the operators produce an invalid spectrum.
         """
+        energy_grid, density = self.reconstruct_sample_arrays(
+            boundaries=boundaries, spatial_multipliers=spatial_multipliers,
+            amplitude_multipliers=amplitude_multipliers, energy_shift_mev=energy_shift_mev,
+            amplitude_shift_pct=amplitude_shift_pct, mode=mode,
+        )
+        return PhononSpectra.from_standardized(
+            energy_grid, density, original_starts_at_zero=True, normalized=mode == "stochastic",
+        )
+
+    def reconstruct_sample_arrays(
+        self, *, boundaries: np.ndarray,
+        spatial_multipliers: np.ndarray | None = None,
+        amplitude_multipliers: np.ndarray | None = None,
+        energy_shift_mev: np.ndarray | None = None,
+        amplitude_shift_pct: np.ndarray | None = None,
+        mode: str = "stochastic",
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Replay one vibrational spectrum as arrays on its physical support.
+
+        Parameters
+        ----------
+        boundaries : array_like
+            Recorded domains in eV with shape (n_domains, 2).
+        spatial_multipliers, amplitude_multipliers : array_like or None, optional
+            One-dimensional state in [-1, 1], with one value per domain
+            or one shared value for random-group correlation. For coupled
+            stochastic replay, supply spatial_multipliers and omit amplitude_multipliers.
+        energy_shift_mev, amplitude_shift_pct : array_like or None, optional
+            One-dimensional shifts in meV and percent, as an alternative to
+            multipliers. A disabled physical shift may be omitted or zero.
+        mode : {"stochastic", "preview"}, optional
+            Replay normalized stochastic samples or unnormalized preview states.
+
+        Returns
+        -------
+        energy_grid : numpy.ndarray
+            One-dimensional float64 energy coordinates in eV, without padding.
+        density : numpy.ndarray
+            One-dimensional float64 phonon density in inverse eV on that grid.
+
+        Notes
+        -----
+        The arrays are views of this call's result. Changing them does not
+        affect the reference spectrum or other calls.
+
+        Raises
+        ------
+        ValueError
+            If vibrational sampling is inactive or the recorded inputs are invalid.
+        RuntimeError
+            If the operators produce an invalid spectrum.
+        """
         if self._vibration_sampler is None:
             raise ValueError("Reconstruction requires active vibrational perturbations.")
         batch = self._vibration_sampler._reconstruct(
@@ -1507,10 +1559,7 @@ class TaraSampler:
             amplitude_shift_pct=amplitude_shift_pct, mode=mode, batch_size=1, rank=1,
         )
         length = batch.sample_lengths[0]
-        return PhononSpectra.from_standardized(
-            batch.energy_grid[:length], batch.density[0, :length],
-            original_starts_at_zero=True, normalized=mode == "stochastic",
-        )
+        return batch.energy_grid[:length], batch.density[0, :length]
 
     def reconstruct_batch(
         self, *, boundaries: np.ndarray,
