@@ -1,4 +1,4 @@
-"""Measure one deterministic replay case without adding timing assertions to CI."""
+"""Benchmark deterministic spectrum replay outside the ordinary test suite."""
 
 import argparse
 import json
@@ -7,10 +7,13 @@ from pathlib import Path
 import platform
 import resource
 from statistics import median
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from unittest.mock import patch
 
+import numba
 import numpy as np
 import pandas as pd
 import scipy
@@ -223,8 +226,144 @@ def benchmark(args):
     )
 
 
+def _prepare_sweep(args: argparse.Namespace, directory: Path) -> int:
+    """Save a shared topology, recorded state, and a one-thread reference replay.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Benchmark sample count, reference, and methods.
+    directory : pathlib.Path
+        Temporary transfer directory for the worker subprocesses.
+
+    Returns
+    -------
+    int
+        Number of energy points in the unpadded reference spectrum.
+    """
+    reference = reference_spectrum(args.reference)
+    config = TaraConfig(n_samples=args.samples, random_seed=0,
+                        max_energy_shift_mev=1.5, max_amplitude_shift_pct=5.0)
+    sampler = TaraSampler(config, reference, args.amplitude, args.spatial)
+    ensemble = sampler.generate_ensemble(batch_size=args.batch_size)
+    block, = ensemble.sampling_blocks
+    args_for_replay = dict(
+        boundaries=block.boundaries, spatial_multipliers=block.spatial_multipliers,
+        amplitude_multipliers=block.amplitude_multipliers,
+    )
+    del ensemble
+
+    baseline = sampler.reconstruct_batch(**args_for_replay, batch_size=args.batch_size)
+    np.savez(directory / "inputs.npz", reference_grid=reference.energy_grid,
+             reference_density=reference.density_values,
+             original_starts_at_zero=reference.original_starts_at_zero, **args_for_replay)
+    np.save(directory / "energy_grid.npy", baseline.energy_grid)
+    np.save(directory / "sample_lengths.npy", baseline.sample_lengths)
+    np.save(directory / "density.npy", baseline.density)
+    return reference.energy_grid.size
+
+
+def _measure_sweep_case(args: argparse.Namespace) -> dict:
+    """Measure replay in one fresh process and verify it against the reference case.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Worker input directory, sample count, methods, batch size, and repetitions.
+
+    Returns
+    -------
+    dict
+        Timing, throughput, process peak memory, and numerical comparison.
+    """
+    directory = args.sweep_case
+    with np.load(directory / "inputs.npz") as inputs:
+        reference = PhononSpectra.from_standardized(
+            inputs["reference_grid"], inputs["reference_density"],
+            original_starts_at_zero=bool(inputs["original_starts_at_zero"]),
+        )
+        state = {key: inputs[key] for key in
+                 ("boundaries", "spatial_multipliers", "amplitude_multipliers")}
+    config = TaraConfig(n_samples=args.samples, max_energy_shift_mev=1.5,
+                        max_amplitude_shift_pct=5.0)
+    sampler = TaraSampler(config, reference, args.amplitude, args.spatial)
+    sampler.reconstruct_batch(
+        boundaries=state["boundaries"], spatial_multipliers=state["spatial_multipliers"][:2],
+        amplitude_multipliers=state["amplitude_multipliers"][:2], batch_size=args.batch_size,
+    )
+
+    elapsed = []
+    for repetition in range(args.repeats):
+        result, duration = timed_call(sampler.reconstruct_batch, **state, batch_size=args.batch_size)
+        elapsed.append(duration)
+        if repetition < args.repeats - 1:
+            del result
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+    np.testing.assert_array_equal(result.energy_grid, np.load(directory / "energy_grid.npy"))
+    np.testing.assert_array_equal(result.sample_lengths, np.load(directory / "sample_lengths.npy"))
+    expected = np.load(directory / "density.npy", mmap_mode="r")
+    maximum_absolute, maximum_relative, failed = compare_rows(result, expected)
+    seconds = median(elapsed)
+    return dict(
+        batch_size=args.batch_size, numba_threads=numba.get_num_threads(),
+        median_seconds=seconds, samples_per_second=args.samples / seconds,
+        peak_rss_mib=rss / (1024 ** (2 if sys.platform == "darwin" else 1)),
+        max_absolute_error=maximum_absolute, max_relative_error=maximum_relative,
+        failed_comparisons=failed, energy_grid_exact=True, sample_lengths_exact=True,
+    )
+
+
+def benchmark_sweep(args: argparse.Namespace) -> dict:
+    """Sweep batch sizes and Numba thread counts in isolated subprocesses.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Dataset, numerical methods, and sweep settings.
+
+    Returns
+    -------
+    dict
+        Environment, reference setting, and results for each combination.
+    """
+    batch_sizes = args.sweep_batch_sizes or [args.batch_size]
+    thread_counts = args.sweep_numba_threads or [numba.get_num_threads()]
+    with TemporaryDirectory(prefix="tara-replay-sweep-") as temp:
+        directory = Path(temp)
+        previous_threads = numba.get_num_threads()
+        try:
+            numba.set_num_threads(1)
+            points = _prepare_sweep(args, directory)
+        finally:
+            numba.set_num_threads(previous_threads)
+        base_command = [
+            sys.executable, "-m", "scripts.benchmark_spectrum_reconstruction",
+            "--sweep-case", str(directory), "--samples", str(args.samples),
+            "--repeats", str(args.repeats), "--amplitude", args.amplitude, "--spatial", args.spatial,
+        ]
+        cases = []
+        for threads in thread_counts:
+            env = dict(os.environ, NUMBA_NUM_THREADS=str(threads))
+            for batch_size in batch_sizes:
+                result = subprocess.run(
+                    [*base_command, "--batch-size", str(batch_size)],
+                    env=env, check=True, capture_output=False, stdout=subprocess.PIPE, text=True,
+                )
+                cases.append(json.loads(result.stdout))
+    return dict(
+        reference=str(args.reference or "synthetic"), samples=args.samples, points=points,
+        amplitude=args.amplitude, spatial=args.spatial, repeats=args.repeats,
+        reference_batch_size=args.batch_size, reference_numba_threads=1,
+        python=platform.python_version(), numpy=np.__version__, numba=numba.__version__,
+        scipy=scipy.__version__, machine=platform.machine(),
+        threads={key: os.environ.get(key) for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")},
+        cases=cases,
+    )
+
+
 def main() -> None:
-    """Run one benchmark case and print machine-readable results."""
+    """Run the standalone benchmark and print machine-readable results."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--amplitude", choices=("fast", "precise"), default="fast")
     parser.add_argument("--spatial", choices=("diffeomorphic", "crossfade"), default="diffeomorphic")
@@ -232,10 +371,25 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--reference", type=Path)
+    parser.add_argument("--sweep-batch-sizes", nargs="+", type=int,
+                        help="Measure the supplied reconstruction batch sizes.")
+    parser.add_argument("--sweep-numba-threads", nargs="+", type=int,
+                        help="Measure the supplied Numba thread counts.")
+    parser.add_argument("--sweep-case", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if min(args.samples, args.batch_size, args.repeats) <= 0:
         parser.error("sample count, batch size and repetitions must be positive")
-    print(json.dumps(benchmark(args), indent=2))
+    if min([*(args.sweep_batch_sizes or []), *(args.sweep_numba_threads or []), 1]) <= 0:
+        parser.error("sweep batch sizes and thread counts must be positive")
+    if args.sweep_case is not None:
+        report = _measure_sweep_case(args)
+    elif args.sweep_batch_sizes or args.sweep_numba_threads:
+        report = benchmark_sweep(args)
+    else:
+        report = benchmark(args)
+    print(json.dumps(report, indent=2))
+    if any(case["failed_comparisons"] for case in report.get("cases", ())):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,50 @@
 
 Use the initialized `TaraSampler` to replay the deterministic part of a vibrational perturbation. Each request supplies one topology and its recorded perturbations. You can reconstruct a subset with a different seed or with `n_samples=0`. The latter disables new stochastic generation and emits the existing zero-sample configuration warning. For joint vibration and diffusion configurations these methods return only the vibrational spectrum.
 
+## Stream a newly generated vibrational ensemble
+
+Use `stream_ensemble()` when a consumer can process one batch at a time and
+does not need the complete density matrix. This generates new stochastic
+samples. Use reconstruction to replay parameters already stored on disk.
+
+```python
+def process_batch(block, start_index, spectra):
+    # Store block.boundaries and its multipliers once, on the first callback.
+    if start_index == block.start_index:
+        write_sampling_block(block)
+
+    for offset, length in enumerate(spectra.sample_lengths):
+        write_spectrum(
+            start_index + offset,
+            spectra.energy_grid[:length],
+            spectra.density[offset, :length],
+        )
+
+generation = sampler.stream_ensemble(batch_size=512, on_batch=process_batch)
+```
+
+The example uses writer functions supplied by the caller. Each synchronous
+callback receives the same `SamplingBlock` for batches from that topology,
+a global start index within the ensemble, and a normalized `SpectrumBatch`.
+The shared energy grid is read-only and can have unused capacity at the end.
+The unperturbed reference is separate. The method returns
+`EnsembleGeneration` after the last callback completes. A callback error
+stops evaluation and propagates, so a writer should publish its output only
+after successful completion.
+
+The full topology block is still drawn before any of its numerical batches.
+This preserves Latin hypercube strata and the recorded perturbations as
+batch sizes change. Legacy Monte Carlo restores NumPy's global RNG state
+after each callback. Use a separate generator if the callback itself needs
+random numbers. The callback should leave the sampler's configuration and
+reference spectrum intact.
+
+Streaming supports vibration-only sampling. It keeps one evaluated density
+batch at a time unless the caller retains batches. Peak memory also includes
+the current topology's parameter arrays and the numerical operators' working
+arrays. Existing `generate_ensemble()` callers can still request the full
+in-memory ensemble.
+
 ## Replay a stochastic topology block
 
 ```python
@@ -34,6 +78,25 @@ sample = sampler.reconstruct_sample(
 The sample is a `PhononSpectra` containing only its physical support. The stochastic modes integrate each physical density row to unity. Record the mode as `"preview"` for historical preview states, which use scalar operators and preserve their original areas. Preview batches evaluate one row at a time and maintain the supplied row order.
 
 Bounds have shape `(n_domains, 2)` in eV. Reconstruction uses them in the stored order and accepts gaps. Multipliers are dimensionless with one value per domain, or one shared value per row under `random_group`. Coupled stochastic multiplier records use `amplitude_multipliers=None`. Preview states can specify separate amplitude and spatial values even if stochastic generation was configured as coupled.
+
+## Replay one spectrum as arrays
+
+Use `reconstruct_sample_arrays()` when you need only the energy and density
+values. It takes the same inputs as `reconstruct_sample()` and returns two
+one-dimensional float64 arrays trimmed to the physical support, in eV and
+eV⁻¹. It uses the same stochastic or preview operators and avoids building a
+`PhononSpectra` object.
+
+```python
+energy, density = sampler.reconstruct_sample_arrays(
+    boundaries=block.boundaries,
+    spatial_multipliers=block.spatial_multipliers[local_index],
+    amplitude_multipliers=None if amplitude is None else amplitude[local_index],
+)
+```
+
+Use `reconstruct_sample()` when a downstream API expects a `PhononSpectra`.
+For multiple rows that share a topology, use `reconstruct_batch()`.
 
 ## Replay physical shifts
 
@@ -83,3 +146,25 @@ Run the standalone benchmark from the repository root. Each invocation reports p
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m scripts.benchmark_spectrum_reconstruction \
   --samples 10000 --batch-size 512 --amplitude fast --spatial diffeomorphic
 ```
+
+To tune bulk replay, sweep batch sizes and Numba thread counts on a representative
+reference spectrum. Each combination replays the same recorded inputs in a
+fresh process.
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m scripts.benchmark_spectrum_reconstruction \
+  --reference tests/fixtures/C_sg194_pyrolytic_graphite.ncmat --samples 1000 \
+  --amplitude fast --spatial diffeomorphic --sweep-batch-sizes 256 512 \
+  --sweep-numba-threads 1 4
+```
+
+The sweep reports median warm replay time, samples per second, and peak RSS for
+each worker process. RSS includes Python, imported libraries, sampler setup and
+the reconstructed output. The reference-case setup and comparisons are outside
+the timed runs. The benchmark uses temporary disk space for one dense reference
+batch and removes those files on exit.
+
+The comparison requires exact energy grids and support lengths. Density
+differences use an absolute and relative tolerance of `1e-12`. Repeat the
+command with your actual spectrum and spatial method. Budget Numba threads
+across all processes if the caller runs several reconstructors concurrently.
