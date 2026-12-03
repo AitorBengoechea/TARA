@@ -83,3 +83,25 @@ Run the standalone benchmark from the repository root. Each invocation reports p
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m scripts.benchmark_spectrum_reconstruction \
   --samples 10000 --batch-size 512 --amplitude fast --spatial diffeomorphic
 ```
+
+To tune bulk replay, sweep batch sizes and Numba thread counts on a representative
+reference spectrum. Each combination replays the same recorded inputs in a
+fresh process.
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -m scripts.benchmark_spectrum_reconstruction \
+  --reference tests/fixtures/C_sg194_pyrolytic_graphite.ncmat --samples 1000 \
+  --amplitude fast --spatial diffeomorphic --sweep-batch-sizes 256 512 \
+  --sweep-numba-threads 1 4
+```
+
+The sweep reports median warm replay time, samples per second, and peak RSS for
+each worker process. RSS includes Python, imported libraries, sampler setup and
+the reconstructed output. The reference-case setup and comparisons are outside
+the timed runs. The benchmark uses temporary disk space for one dense reference
+batch and removes those files on exit.
+
+The comparison requires exact energy grids and support lengths. Density
+differences use an absolute and relative tolerance of `1e-12`. Repeat the
+command with your actual spectrum and spatial method. Budget Numba threads
+across all processes if the caller runs several reconstructors concurrently.
