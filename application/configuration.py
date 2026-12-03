@@ -25,6 +25,8 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "base_endf_file": str,
         "temperature_k": float,
         "state": str,
+        "fixed_solid_reference": bool,
+        "reference_temperature_k": float,
         "leapr_file": str,
         "ncmat_file": str,
         "ncrystal_builtin": str,
@@ -385,6 +387,13 @@ def _validate_material(sections: dict[str, dict[str, Any]]) -> None:
         raise ApplicationConfigError("[workflow].backend must be 'njoy' or 'ncrystal'.")
     if material.get("state", "solid") not in ("solid", "liquid"):
         raise ApplicationConfigError("[material].state must be solid or liquid.")
+    fixed_solid_reference = material.get("fixed_solid_reference", False)
+    if fixed_solid_reference and (backend != "njoy" or material.get("state", "solid") != "solid"):
+        raise ApplicationConfigError("[material].fixed_solid_reference requires NJOY solid material.")
+    if "reference_temperature_k" in material:
+        if not fixed_solid_reference:
+            raise ApplicationConfigError("[material].reference_temperature_k requires fixed_solid_reference = true.")
+        _number(material["reference_temperature_k"], "[material].reference_temperature_k", positive=True)
     if material.get("state") == "liquid" and "mti" not in sections["ace"]:
         raise ApplicationConfigError("Liquid ACE requires explicit [ace].mti.")
     if material.get("state") == "liquid" and not sections["sampling"]["auto_normalize"]:

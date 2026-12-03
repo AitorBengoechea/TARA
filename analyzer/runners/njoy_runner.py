@@ -98,6 +98,8 @@ class NjoyRunner(BaseRunner):
             Vibrational spectrum or sampled liquid material.
         **kwargs : Any
             THERMR options and the optional LEAPR `export_full_spectra` flag.
+            Set `material_state="solid"` to use a fixed vibrational reference
+            and pass `reference_temperature_k` if the LEAPR sources differ.
 
         Returns
         -------
@@ -106,7 +108,14 @@ class NjoyRunner(BaseRunner):
         """
         del sample_index  # Execution identity is owned by Processing.
 
+        leapr_options = {
+            key: kwargs[key] for key in ("material_state", "reference_temperature_k") if key in kwargs
+        }
         if isinstance(spectrum, MaterialScatteringModel):
+            if (leapr_options.get("material_state") not in (None, "liquid")
+                    or leapr_options.get("reference_temperature_k") is not None):
+                raise ValueError("A sampled liquid material cannot use fixed solid reference options.")
+            leapr_options = {}
             runner = _NjoyTranslationRunner(self.processor)
             pdos = spectrum.dynamics.continuous
         else:
@@ -121,6 +130,7 @@ class NjoyRunner(BaseRunner):
             thermr_tol=kwargs.get("thermr_tol", 0.05),
             thermr_nbin=kwargs.get("thermr_nbin", 16),
             export_full_spectra=kwargs.get("export_full_spectra", False),
+            **leapr_options,
         ) as execution:
             # Read both tapes while the Processing context still owns the temporary
             # files.

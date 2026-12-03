@@ -357,6 +357,8 @@ class NjoyProcessor:
         thermr_tol: float = 0.05,
         thermr_nbin: int = 16,
         export_full_spectra: bool = False,
+        material_state: str | None = None,
+        reference_temperature_k: float | None = None,
     ) -> Iterator[NjoyExecution]:
         """Prepare and execute one Analyzer spectrum through NJOY transiently.
 
@@ -374,6 +376,10 @@ class NjoyProcessor:
             Number of THERMR angular bins.
         export_full_spectra : bool, optional
             Export continuous ND=0 spectra instead of native sampled modes.
+        material_state : {"solid", "liquid"} or None, optional
+            Fixed-reference solid, exact-tabulated liquid, or legacy selection.
+        reference_temperature_k : float or None, optional
+            Source card label in kelvin for the fixed-solid pathway.
 
         Yields
         ------
@@ -381,11 +387,18 @@ class NjoyProcessor:
             Transient NJOY execution context.
         """
         self._require_analysis_template()
+        leapr_options = {}
+        if material_state is not None or reference_temperature_k is not None:
+            leapr_options = {
+                "material_state": material_state,
+                "reference_temperature_k": reference_temperature_k,
+            }
         leapr_module_text = serialize_leapr_spectrum(
             self._leapr_template,
             spectrum,
             temperature=temperature,
             export_full_spectra=export_full_spectra,
+            **leapr_options,
         )
         with self._execute_analysis_deck(
             leapr_module_text, temperature, thermr_emax, thermr_tol, thermr_nbin,

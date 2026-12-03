@@ -523,6 +523,26 @@ def _validate_scattering_events(
         raise ValueError("Invalid outgoing energies or scattering angles.")
 
 
+def _ncmat_temperature_config(ncmat_file: str | Path, temperature: float) -> str:
+    """Build a native NCrystal configuration at the requested precision.
+
+    Parameters
+    ----------
+    ncmat_file : str or pathlib.Path
+        NCMAT source filename.
+    temperature : float
+        Finite positive calculation temperature in kelvin.
+
+    Returns
+    -------
+    str
+        NCrystal configuration with the requested temperature.
+    """
+    temperature = float(temperature)
+    require_finite_positive(temperature, message="Temperature must be finite and positive.")
+    return f"{ncmat_file};temp={temperature!r}K"
+
+
 class NcrystalProcessor:
     """Own reusable NCrystal execution and temporary-file infrastructure.
 
@@ -599,7 +619,7 @@ class NcrystalProcessor:
     def _initialize_analysis_template(self) -> None:
         """Load and refine the reusable base NCMAT composer.
         """
-        reading = f"{self.base_ncmat_file};temp={self.temperature:.1f}K"
+        reading = _ncmat_temperature_config(self.base_ncmat_file, self.temperature)
         self._base_composer = NC.NCMATComposer.from_cfgstr(reading)
         self._base_composer.refine_crystal_structure(quiet=True)
 
@@ -650,7 +670,7 @@ class NcrystalProcessor:
             )
             self._write_analysis_material(composer, temp_filename, target_lbl)
 
-            reading = f"{temp_filename};temp={self.temperature:.1f}K"
+            reading = _ncmat_temperature_config(temp_filename, self.temperature)
             mat = NC.load(reading)
             nuc_data = NuclearData(
                 ncmat_cfg=reading,
@@ -853,9 +873,9 @@ class NcrystalProcessor:
             raise UnsupportedLiquidAceExport(
                 "Plugin liquid scattering cannot be exported by the solid ncmat2endf path."
             )
+        ncmat_cfg = _ncmat_temperature_config(ncmat_filepath, temperature)
         target_path = Path(output_endf_path)
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        ncmat_cfg = f"{ncmat_filepath};temp={temperature:.1f}K"
 
         # Scope backend scratch data to a workspace that will be removed after execution.
         with tempfile.TemporaryDirectory() as tmp_dir:
