@@ -2,6 +2,7 @@
 Main orchestration engine for TARA stochastic sampling.
 """
 
+from collections.abc import Callable
 from functools import cached_property
 from typing import List, Sequence, Tuple
 
@@ -550,7 +551,8 @@ class VibrationSampler:
             amplitude_rows = None if amplitude is None else amplitude[rows]
             batch = PerturbationBatch(start, stop, domains, spatial[rows], amplitude_rows)
             result = self._perturb_batch_arrays(batch, grid, normalize=True)
-            self._store_batch_result(batch, result, grid, density, lengths)
+            self._validate_batch_result(batch, result, grid)
+            self._store_batch_result(batch.start_index, result, density, lengths)
         return SpectrumBatch(grid, density, lengths)
 
     def generate_ensemble(
@@ -587,14 +589,7 @@ class VibrationSampler:
             If a batch operator returns invalid arrays or a grid incompatible
             with the canonical TARA extension rule.
         """
-        if self.config.n_samples <= 0:
-            raise ValueError(
-                "Cannot generate a stochastic ensemble with n_samples=0. "
-                "Set n_samples > 0 or use generate_preview() instead."
-            )
-        if not isinstance(batch_size, (int, np.integer)) or batch_size <= 0:
-            raise ValueError("batch_size must be a positive integer.")
-
+        self._validate_generation_request(batch_size)
         capacity_grid = self._build_ensemble_capacity_grid()
         density_matrix = np.zeros(
             (self.config.n_samples, capacity_grid.size),
@@ -603,32 +598,140 @@ class VibrationSampler:
         sample_lengths = np.empty(self.config.n_samples, dtype=np.int64)
         sampling_blocks: List[SamplingBlock] = []
 
-        # Topology remains the outer scientific unit. Random states are drawn for
-        # the complete topology block before numerical chunking so changing
-        # ``batch_size`` does not change the random-number sequence.
-        for subensemble_id, (
-            start_idx,
-            end_idx,
-            boundaries,
-        ) in enumerate(self.topology_strategy.generate_topology_plan()):
-            block = self._generate_topology_block(
-                subensemble_id, start_idx, end_idx, boundaries, int(batch_size),
-                capacity_grid, density_matrix, sample_lengths,
-            )
-            sampling_blocks.append(block)
+        def collect(block: SamplingBlock, start_index: int, spectra: SpectrumBatch) -> None:
+            """Copy one validated batch into the assembled ensemble.
 
+            Parameters
+            ----------
+            block : SamplingBlock
+                Shared stochastic state for this batch's topology.
+            start_index : int
+                Global index of the batch's first row.
+            spectra : SpectrumBatch
+                Canonical grid and evaluated densities.
+            """
+            if start_index == block.start_index:
+                sampling_blocks.append(block)
+            self._store_batch_result(start_index, spectra, density_matrix, sample_lengths)
+
+        self._generate_batches(int(batch_size), capacity_grid, collect)
         return self._assemble_ensemble(
-            capacity_grid,
-            density_matrix,
-            sample_lengths,
-            sampling_blocks,
+            capacity_grid, density_matrix, sample_lengths, sampling_blocks,
         )
 
+    def stream_ensemble(
+        self, batch_size: int = 512, *,
+        on_batch: Callable[[SamplingBlock, int, SpectrumBatch], None],
+    ) -> EnsembleGeneration:
+        """Evaluate stochastic vibrational batches without retaining their densities.
+
+        Parameters
+        ----------
+        batch_size : int, optional
+            Maximum number of spectra evaluated per callback.
+        on_batch : callable
+            Synchronous consumer of the topology's SamplingBlock, the global
+            start index, and the validated SpectrumBatch.
+
+        Returns
+        -------
+        EnsembleGeneration
+            Generation settings for this stream, returned after it completes.
+
+        Raises
+        ------
+        TypeError
+            If on_batch is not callable.
+        ValueError
+            If the sample count or batch size is invalid.
+        """
+        if not callable(on_batch):
+            raise TypeError("on_batch must be callable.")
+        if isinstance(batch_size, (bool, np.bool_)):
+            raise ValueError("batch_size must be a positive integer.")
+        self._validate_generation_request(batch_size)
+        generation = self._generation_record(self.config.n_samples)
+        capacity_grid = self._build_ensemble_capacity_grid()
+        callback_grid = capacity_grid.copy()
+        callback_grid.setflags(write=False)
+        monte_carlo = generation.sampling_method == "monte_carlo"
+
+        def emit(block: SamplingBlock, start_index: int, spectra: SpectrumBatch) -> None:
+            """Deliver a batch without exposing the sampler's grid or RNG state.
+
+            Parameters
+            ----------
+            block : SamplingBlock
+                Shared stochastic state for this batch's topology.
+            start_index : int
+                Global index of the batch's first row.
+            spectra : SpectrumBatch
+                Canonical grid and evaluated densities.
+            """
+            batch = SpectrumBatch(callback_grid.view(), spectra.density, spectra.sample_lengths)
+            if not monte_carlo:
+                on_batch(block, start_index, batch)
+                return
+
+            # Legacy Monte Carlo draws use NumPy's global state across topology blocks.
+            state = np.random.get_state()
+            try:
+                on_batch(block, start_index, batch)
+            finally:
+                np.random.set_state(state)
+
+        self._generate_batches(int(batch_size), capacity_grid, emit)
+        return generation
+
+    def _validate_generation_request(self, batch_size: int) -> None:
+        """Check the sample count and numerical chunk size before generation.
+
+        Parameters
+        ----------
+        batch_size : int
+            Maximum number of rows evaluated together.
+        """
+        if self.config.n_samples <= 0:
+            raise ValueError(
+                "Cannot generate a stochastic ensemble with n_samples=0. "
+                "Set n_samples > 0 or use generate_preview() instead."
+            )
+        if not isinstance(batch_size, (int, np.integer)) or batch_size <= 0:
+            raise ValueError("batch_size must be a positive integer.")
+
+    def _generate_batches(
+        self, batch_size: int, capacity_grid: np.ndarray,
+        on_batch: Callable[[SamplingBlock, int, SpectrumBatch], None],
+    ) -> None:
+        """Visit topology blocks in order and deliver their evaluated batches.
+
+        Parameters
+        ----------
+        batch_size : int
+            Maximum number of rows evaluated together.
+        capacity_grid : numpy.ndarray
+            Shared output grid in eV.
+        on_batch : callable
+            Consumer of the block, global start index, and evaluated spectra.
+        """
+        next_index = 0
+        n_samples = self.config.n_samples
+        for subensemble_id, (start_idx, end_idx, boundaries) in enumerate(
+            self.topology_strategy.generate_topology_plan()
+        ):
+            if start_idx != next_index or not start_idx < end_idx <= n_samples:
+                raise ValueError("Topology blocks must cover the ensemble in order without gaps.")
+            self._generate_topology_block(
+                subensemble_id, start_idx, end_idx, boundaries, batch_size, capacity_grid, on_batch,
+            )
+            next_index = end_idx
+        if next_index != n_samples:
+            raise ValueError("Topology blocks must cover the full ensemble.")
+
     def _generate_topology_block(
-        self, subensemble_id, start_idx, end_idx, boundaries, batch_size,
-        capacity_grid, density_matrix, sample_lengths,
-    ) -> SamplingBlock:
-        """Draw, evaluate, and record one topology block.
+        self, subensemble_id, start_idx, end_idx, boundaries, batch_size, capacity_grid, on_batch,
+    ) -> None:
+        """Draw the complete stochastic design, then evaluate one batch at a time.
 
         Parameters
         ----------
@@ -642,40 +745,14 @@ class VibrationSampler:
             Maximum number of rows evaluated together.
         capacity_grid : numpy.ndarray
             Shared output grid in eV.
-        density_matrix, sample_lengths : numpy.ndarray
-            Preallocated output arrays updated in place.
-
-        Returns
-        -------
-        SamplingBlock
-            Compact copy of the random state for the block.
+        on_batch : callable
+            Consumer of the block, global start index, and evaluated spectra.
         """
         boundaries_arr = np.asarray(boundaries, dtype=np.float64)
         spatial, amplitude = self._draw_block_multipliers(
             end_idx - start_idx, len(boundaries), subensemble_id,
         )
-
-        # Chunk only the numerical work. Random design is complete for the block.
-        for local_start in range(0, end_idx - start_idx, batch_size):
-            local_end = min(local_start + batch_size, end_idx - start_idx)
-            batch = PerturbationBatch(
-                start_index=start_idx + local_start,
-                end_index=start_idx + local_end,
-                boundaries=boundaries_arr,
-                spatial_multipliers=spatial[local_start:local_end],
-                amplitude_multipliers=(
-                    None if self.config.variable_coupling == "coupled"
-                    else amplitude[local_start:local_end]
-                ),
-            )
-            result = self._perturb_batch_arrays(
-                batch=batch, capacity_grid=capacity_grid, normalize=True,
-            )
-            self._store_batch_result(
-                batch, result, capacity_grid, density_matrix, sample_lengths,
-            )
-
-        return SamplingBlock(
+        block = SamplingBlock(
             start_index=start_idx,
             end_index=end_idx,
             boundaries=boundaries_arr,
@@ -685,6 +762,28 @@ class VibrationSampler:
                 else self._compact_multiplier_state(amplitude)
             ),
         )
+
+        # Reuse the saved multipliers, including one-column correlated blocks.
+        shape = (end_idx - start_idx, len(boundaries))
+        spatial = np.broadcast_to(block.spatial_multipliers, shape)
+        amplitude = (
+            None if block.amplitude_multipliers is None
+            else np.broadcast_to(block.amplitude_multipliers, shape)
+        )
+
+        # Chunk only the numerical work after the complete block design is available.
+        for start in range(start_idx, end_idx, batch_size):
+            stop = min(start + batch_size, end_idx)
+            rows = slice(start - start_idx, stop - start_idx)
+            batch = PerturbationBatch(
+                start_index=start, end_index=stop, boundaries=block.boundaries,
+                spatial_multipliers=spatial[rows],
+                amplitude_multipliers=None if amplitude is None else amplitude[rows],
+            )
+            result = self._perturb_batch_arrays(batch, capacity_grid, normalize=True)
+            self._validate_batch_result(batch, result, capacity_grid)
+            on_batch(block, start, result)
+            del result
 
     def _draw_block_multipliers(self, n_sub_samples: int, n_domains: int, subensemble_id: int):
         """Draw the complete stochastic multiplier matrices for one topology.
@@ -730,32 +829,47 @@ class VibrationSampler:
         return spatial_multipliers, amplitude_multipliers
 
     @staticmethod
-    def _store_batch_result(batch, result, capacity_grid, density_matrix, sample_lengths) -> None:
-        """Write one validated result to the preallocated ensemble arrays.
+    def _validate_batch_result(batch, result, capacity_grid) -> None:
+        """Check that the result matches the requested batch and grid.
 
         Parameters
         ----------
         batch : PerturbationBatch
-            Input batch carrying the destination sample indices.
+            Input batch carrying the expected sample range.
         result : SpectrumBatch
-            Warped and normalized spectra for the batch.
+            Evaluated spectra and physical support lengths.
         capacity_grid : numpy.ndarray
             Canonical energy coordinates in eV.
-        density_matrix, sample_lengths : numpy.ndarray
-            Destination density rows and support lengths.
 
         Raises
         ------
         RuntimeError
-            If the result does not use the canonical grid.
+            If the result has an unexpected row count or energy grid.
         """
-        if not np.allclose(result.energy_grid, capacity_grid, rtol=1e-10, atol=1e-12):
+        if len(result.sample_lengths) != batch.end_index - batch.start_index:
+            raise RuntimeError("The number of evaluated spectra does not match the batch.")
+        if result.energy_grid.shape != capacity_grid.shape or not np.allclose(
+            result.energy_grid, capacity_grid, rtol=1e-10, atol=1e-12,
+        ):
             raise RuntimeError(
                 "Batch spatial operator changed the canonical TARA "
                 "energy grid. Ensemble aggregation does not interpolate."
             )
 
-        rows = slice(batch.start_index, batch.end_index)
+    @staticmethod
+    def _store_batch_result(start_index, result, density_matrix, sample_lengths) -> None:
+        """Copy validated rows into preallocated ensemble arrays.
+
+        Parameters
+        ----------
+        start_index : int
+            Global row index of the first batch sample.
+        result : SpectrumBatch
+            Evaluated spectra and physical lengths to copy.
+        density_matrix, sample_lengths : numpy.ndarray
+            Destination density rows and support lengths.
+        """
+        rows = slice(start_index, start_index + len(result.sample_lengths))
         density_matrix[rows, :] = result.density
         sample_lengths[rows] = result.sample_lengths
 
@@ -1629,6 +1743,48 @@ class TaraSampler:
         if self._vibration_sampler is None:
             raise ValueError("A preview requires active vibrational perturbations.")
         return self._vibration_sampler.generate_preview()
+
+    def stream_ensemble(
+        self, batch_size: int = 512, *,
+        on_batch: Callable[[SamplingBlock, int, SpectrumBatch], None],
+    ) -> EnsembleGeneration:
+        """Generate a vibrational ensemble for a synchronous batch consumer.
+
+        Parameters
+        ----------
+        batch_size : int, optional
+            Maximum number of spectra evaluated per callback.
+        on_batch : callable
+            Consumer taking the shared topology block, the global start index,
+            and a SpectrumBatch. Its energy grid is read-only. Slice each
+            density row using its physical sample length. The callback must
+            leave the sampler configuration and reference spectrum intact.
+
+        Returns
+        -------
+        EnsembleGeneration
+            Generation settings returned after successful delivery. The
+            reference spectrum is not emitted as a stochastic sample.
+
+        Notes
+        -----
+        A callback exception stops generation and propagates to the caller.
+        Retaining batches in the callback increases memory usage. Under
+        legacy Monte Carlo, any changes to NumPy's global random state made
+        by the callback are restored before the sampler continues. Use a
+        separate random generator for random work inside the callback.
+
+        Raises
+        ------
+        ValueError
+            If the configuration is not vibration-only, or the sample count
+            or batch size is invalid.
+        TypeError
+            If on_batch is not callable.
+        """
+        if self._vibration_sampler is None or self._diffusion_sampler is not None:
+            raise ValueError("Streaming generation requires vibration-only sampling.")
+        return self._vibration_sampler.stream_ensemble(batch_size, on_batch=on_batch)
 
     def generate_ensemble(self, batch_size: int = 512) -> SpectraEnsemble | MaterialEnsemble:
         """Generate and return all stochastic samples for this experiment.

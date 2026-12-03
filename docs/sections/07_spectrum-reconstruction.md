@@ -2,6 +2,50 @@
 
 Use the initialized `TaraSampler` to replay the deterministic part of a vibrational perturbation. Each request supplies one topology and its recorded perturbations. You can reconstruct a subset with a different seed or with `n_samples=0`. The latter disables new stochastic generation and emits the existing zero-sample configuration warning. For joint vibration and diffusion configurations these methods return only the vibrational spectrum.
 
+## Stream a newly generated vibrational ensemble
+
+Use `stream_ensemble()` when a consumer can process one batch at a time and
+does not need the complete density matrix. This generates new stochastic
+samples. Use reconstruction to replay parameters already stored on disk.
+
+```python
+def process_batch(block, start_index, spectra):
+    # Store block.boundaries and its multipliers once, on the first callback.
+    if start_index == block.start_index:
+        write_sampling_block(block)
+
+    for offset, length in enumerate(spectra.sample_lengths):
+        write_spectrum(
+            start_index + offset,
+            spectra.energy_grid[:length],
+            spectra.density[offset, :length],
+        )
+
+generation = sampler.stream_ensemble(batch_size=512, on_batch=process_batch)
+```
+
+The example uses writer functions supplied by the caller. Each synchronous
+callback receives the same `SamplingBlock` for batches from that topology,
+a global start index within the ensemble, and a normalized `SpectrumBatch`.
+The shared energy grid is read-only and can have unused capacity at the end.
+The unperturbed reference is separate. The method returns
+`EnsembleGeneration` after the last callback completes. A callback error
+stops evaluation and propagates, so a writer should publish its output only
+after successful completion.
+
+The full topology block is still drawn before any of its numerical batches.
+This preserves Latin hypercube strata and the recorded perturbations as
+batch sizes change. Legacy Monte Carlo restores NumPy's global RNG state
+after each callback. Use a separate generator if the callback itself needs
+random numbers. The callback should leave the sampler's configuration and
+reference spectrum intact.
+
+Streaming supports vibration-only sampling. It keeps one evaluated density
+batch at a time unless the caller retains batches. Peak memory also includes
+the current topology's parameter arrays and the numerical operators' working
+arrays. Existing `generate_ensemble()` callers can still request the full
+in-memory ensemble.
+
 ## Replay a stochastic topology block
 
 ```python

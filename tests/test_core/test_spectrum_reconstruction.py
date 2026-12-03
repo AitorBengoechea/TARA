@@ -382,6 +382,9 @@ def test_coupled_errors_and_joint_scope(reference, config):
                                       max_amplitude_shift_pct=0.0), material=material)
     with pytest.raises(ValueError, match="active vibrational"):
         translation.reconstruct_sample(**args)
+    for unsupported in (sampler, translation):
+        with pytest.raises(ValueError, match="vibration-only"):
+            unsupported.stream_ensemble(on_batch=lambda *_: pytest.fail("unexpected batch"))
 
 
 def test_stochastic_zero_and_extrema(reference, config, monkeypatch):
@@ -456,3 +459,155 @@ def test_single_sample_arrays_are_independent_of_reference_and_other_calls(refer
     np.testing.assert_array_equal(replay_density, expected.density_values)
     np.testing.assert_array_equal(reference.energy_grid, ref_energy)
     np.testing.assert_array_equal(reference.density_values, ref_density)
+
+
+@pytest.mark.parametrize(
+    ("amplitude", "spatial", "correlation", "coupling"),
+    [
+        ("fast", "diffeomorphic", "independent", "independent"),
+        ("precise", "crossfade", "random_group", "coupled"),
+    ],
+)
+def test_stream_matches_dense_ensemble(reference, config, amplitude, spatial, correlation, coupling):
+    """Keep the per-topology Latin design and normalized spectra across chunks."""
+    options = replace(
+        config, grid_partition_method="automatic", domain_splitting_strategy="random",
+        correlation_strategy=correlation, variable_coupling=coupling, random_seed=37,
+    )
+    sampler = TaraSampler(options, reference, amplitude, spatial)
+    expected = sampler.generate_ensemble(batch_size=5)
+    assert len(expected.sampling_blocks) > 1
+    expected_density = expected.pdos.to_numpy()
+    expected_grid = expected.energy_grid
+    blocks = []
+    offsets = []
+    cursor = 0
+
+    def compare(block, start, spectra):
+        """Compare physical data and make sure repeated callbacks share their block."""
+        nonlocal cursor
+        assert start == cursor
+        stop = start + len(spectra.sample_lengths)
+        assert block.start_index <= start < stop <= block.end_index
+        assert spectra.density.shape[0] <= 2
+        if start == block.start_index:
+            blocks.append(block)
+            offsets.append(start)
+        else:
+            assert block is blocks[-1]
+        assert not spectra.energy_grid.flags.writeable
+        np.testing.assert_array_equal(spectra.energy_grid[:expected_grid.size], expected_grid)
+        np.testing.assert_allclose(spectra.density[:, :expected_grid.size], expected_density[start:stop],
+                                   rtol=1e-12, atol=1e-12)
+        for row, length in enumerate(spectra.sample_lengths):
+            assert length == expected.sample(start + row).energy_grid.size
+            assert np.all(spectra.density[row, length:] == 0.0)
+            assert np.trapezoid(spectra.density[row, :length], spectra.energy_grid[:length]) == (
+                pytest.approx(1.0, abs=1e-12)
+            )
+        cursor = stop
+
+    generation = sampler.stream_ensemble(batch_size=2, on_batch=compare)
+
+    assert generation == expected.generation
+    assert cursor == len(expected)
+    assert offsets == [block.start_index for block in expected.sampling_blocks]
+    for actual, recorded in zip(blocks, expected.sampling_blocks, strict=True):
+        assert (actual.start_index, actual.end_index) == (recorded.start_index, recorded.end_index)
+        np.testing.assert_array_equal(actual.boundaries, recorded.boundaries)
+        np.testing.assert_array_equal(actual.spatial_multipliers, recorded.spatial_multipliers)
+        np.testing.assert_array_equal(actual.amplitude_multipliers, recorded.amplitude_multipliers)
+        count = actual.end_index - actual.start_index
+        bins = np.floor((actual.spatial_multipliers + 1.0) * (count / 2.0)).astype(int)
+        np.testing.assert_array_equal(
+            np.sort(bins, axis=0), np.broadcast_to(np.arange(count)[:, None], bins.shape),
+        )
+
+
+def test_stream_preserves_legacy_monte_carlo_through_callbacks(reference, config):
+    """Preserve later topology draws and the final global RNG state."""
+    options = replace(config, sampling_method="monte_carlo", grid_partition_method="automatic",
+                      domain_splitting_strategy="random")
+    blocks = []
+
+    def consume(block, start, spectra):
+        """Exercise callback-side random work between sampler draws."""
+        np.random.uniform(size=23)
+        if start == block.start_index:
+            blocks.append(block)
+
+    previous = np.random.get_state()
+    try:
+        np.random.seed(121)
+        expected = TaraSampler(options, reference).generate_ensemble(batch_size=5)
+        expected_state = np.random.get_state()
+        np.random.seed(121)
+        TaraSampler(options, reference).stream_ensemble(batch_size=2, on_batch=consume)
+        actual_state = np.random.get_state()
+    finally:
+        np.random.set_state(previous)
+
+    assert len(blocks) == len(expected.sampling_blocks) > 1
+    for actual, recorded in zip(blocks, expected.sampling_blocks):
+        np.testing.assert_array_equal(actual.boundaries, recorded.boundaries)
+        np.testing.assert_array_equal(actual.spatial_multipliers, recorded.spatial_multipliers)
+        np.testing.assert_array_equal(actual.amplitude_multipliers, recorded.amplitude_multipliers)
+    assert actual_state[0] == expected_state[0] and actual_state[2:] == expected_state[2:]
+    np.testing.assert_array_equal(actual_state[1], expected_state[1])
+
+
+def test_stream_releases_density_batches(reference, config, monkeypatch):
+    """Release previous outputs before evaluating another batch."""
+    import weakref
+
+    sampler = TaraSampler(config, reference)
+    vibration = sampler._vibration_sampler
+    evaluate = vibration._perturb_batch_arrays
+    last_density = None
+
+    def evaluate_next(*args, **kwargs):
+        """Observe batch lifetimes at the start of the numerical evaluation."""
+        if last_density is not None:
+            assert last_density() is None
+        return evaluate(*args, **kwargs)
+
+    def consume(block, start, spectra):
+        """Remember the density through a weak reference only."""
+        nonlocal last_density
+        last_density = weakref.ref(spectra.density)
+
+    monkeypatch.setattr(vibration, "_perturb_batch_arrays", evaluate_next)
+    sampler.stream_ensemble(batch_size=3, on_batch=consume)
+    assert last_density is not None and last_density() is None
+
+
+def test_stream_stops_on_callback_error(reference, config):
+    """Propagate the original exception without calling the consumer again."""
+    calls = []
+
+    def reject(block, start, spectra):
+        """Fail at the first consumer call."""
+        calls.append(start)
+        raise OSError("writer failed")
+
+    with pytest.raises(OSError, match="writer failed"):
+        TaraSampler(config, reference).stream_ensemble(batch_size=3, on_batch=reject)
+    assert calls == [0]
+
+
+def test_stream_validates_request_before_generation(reference, config):
+    """Reject invalid batch sizes, missing consumers, and a zero sample count."""
+    def unexpected(*args):
+        """Fail if an invalid request reaches the consumer."""
+        pytest.fail("invalid request reached the consumer")
+
+    sampler = TaraSampler(config, reference)
+    for size in (0, -1, True, 2.5):
+        with pytest.raises(ValueError, match="batch_size"):
+            sampler.stream_ensemble(batch_size=size, on_batch=unexpected)
+    with pytest.raises(TypeError, match="on_batch"):
+        sampler.stream_ensemble(on_batch=None)
+    with pytest.warns(UserWarning, match="n_samples"):
+        no_samples = replace(config, n_samples=0)
+    with pytest.raises(ValueError, match="n_samples"):
+        TaraSampler(no_samples, reference).stream_ensemble(on_batch=unexpected)
