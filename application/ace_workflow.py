@@ -252,6 +252,11 @@ def _process_njoy(config: AceApplicationConfig, endf_dir: Path, njoy: Path):
     samples = _sample_leapr_material(config, source, material, template, pdos)
     # Preserve the original call signature for legacy solid configurations.
     state_options = {'material_state': material['state']} if 'state' in material else {}
+    if material.get('fixed_solid_reference'):
+        state_options.update(
+            fixed_solid_reference=True,
+            reference_temperature_k=material.get('reference_temperature_k'),
+        )
     orchestrator = NjoyBatchOrchestrator(
         njoy_exec=str(njoy), **_execution_limits(config),
     )
@@ -302,6 +307,14 @@ def _sample_leapr_material(
             template, state='liquid', temperature=material['temperature_k'],
         )
         pdos = physical_model.dynamics.continuous.pdos
+    elif material.get('fixed_solid_reference'):
+        from input_output.leapr.workflows import prepare_full_vibrational_template
+
+        reference = prepare_full_vibrational_template(
+            template, material_state='solid',
+            reference_temperature_k=material.get('reference_temperature_k'),
+        )
+        pdos = reference.pdos
     diffusion_options = config.sections.get('diffusion_sampling', {})
     if diffusion_options.get('enabled', False):
         return _prepare_diffusion_ensemble(config, physical_model, pdos)

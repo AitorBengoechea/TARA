@@ -122,7 +122,11 @@ def _build_uniform_grid(
         delta /= max(1, subdiv)
     margin = max(2.0 * delta, _GAUSSIAN_MARGIN_SIGMAS * oscillator_sigma_ev) if active else 0.0
     upper = max(float(source[-1]), max(active, default=0.0) + margin)
-    return np.arange(int(np.ceil(upper / delta)) + 1, dtype=float) * delta
+    last_interval = int(np.ceil(upper / delta))
+    # Subdividing the source spacing can round the last knot below the endpoint.
+    if last_interval * delta < upper:
+        last_interval += 1
+    return np.arange(last_interval + 1, dtype=float) * delta
 
 
 def _validate_uniform_grid(grid: np.ndarray, source_end: float) -> None:
