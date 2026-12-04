@@ -437,6 +437,56 @@ def test_normalization_excludes_first_interval_past_sample_support():
     np.testing.assert_array_equal(normalized.density, expected)
 
 
+@pytest.mark.parametrize("normalize", [False, True])
+def test_generated_batch_validation_matches_prefix_integrals(normalize):
+    """Use physical row endpoints and preserve output across chunk sizes."""
+    rng = np.random.default_rng(216)
+    energy = np.r_[0.0, np.cumsum(rng.uniform(1e-5, 1e-3, 257))]
+    density = rng.random((65, len(energy)))
+    lengths = rng.integers(2, len(energy) + 1, size=len(density))
+    lengths[0], lengths[-1] = 2, len(energy)
+    expected = np.zeros_like(density)
+    for row, length in enumerate(lengths):
+        prefix = density[row, :length]
+        area = np.trapezoid(prefix, energy[:length]) if normalize else 1.0
+        expected[row, :length] = prefix / area
+
+    written = density.copy()
+    result = VibrationSampler._validate_generated_batch(
+        SpectrumBatch(energy, written, lengths), normalize=normalize,
+    )
+    smaller_batches = [
+        VibrationSampler._validate_generated_batch(
+            SpectrumBatch(energy, density[start:start + 5].copy(), lengths[start:start + 5]),
+            normalize=normalize,
+        ).density
+        for start in range(0, len(density), 5)
+    ]
+
+    assert result.density is written
+    np.testing.assert_array_equal(result.sample_lengths, lengths)
+    np.testing.assert_allclose(result.density, expected, rtol=1e-12, atol=0.0)
+    np.testing.assert_array_equal(result.density, np.vstack(smaller_batches))
+
+
+@pytest.mark.parametrize(("invalid", "message"), [
+    ([0.0, 1.0, np.nan], "NaN or infinite"),
+    ([0.0, 1.0, -0.5], "negative values"),
+    ([0.0, 0.0, 5.0], r"integrals at rows \[1\]"),
+    ([1e308, 1e308, 0.0], r"integrals at rows \[1\]"),
+])
+def test_generated_batch_rejects_bad_rows_before_writing(invalid, message):
+    """Reject invalid areas or padding before changing any of the rows."""
+    energy = np.array([0.0, 0.5, 1.0])
+    density = np.array([[0.0, 2.0, 20.0], invalid])
+    original = density.copy()
+    with pytest.raises(RuntimeError, match=message):
+        VibrationSampler._validate_generated_batch(
+            SpectrumBatch(energy, density, np.array([2, 2])), normalize=True,
+        )
+    np.testing.assert_array_equal(density, original)
+
+
 def test_single_sample_arrays_are_independent_of_reference_and_other_calls(reference, config):
     """Replay physical shifts without changing the saved reference or later outputs."""
     sampler = TaraSampler(config, reference)
