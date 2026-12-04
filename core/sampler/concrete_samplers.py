@@ -30,6 +30,7 @@ from core.sampler.reconstruction import (
 )
 
 # Import the mathematical operators
+from core.math_engine.batch_normalization import normalize_batch_support
 from core.math_engine.bspline_fit import (
     BsplineAmplitudePerturber,
     BsplineFitter,
@@ -1135,19 +1136,8 @@ class VibrationSampler:
         density = np.asarray(batch.density, dtype=np.float64)
         sample_lengths = np.asarray(batch.sample_lengths, dtype=np.int64)
 
-        VibrationSampler._validate_batch_layout(x_grid, density, sample_lengths)
-
-        areas = VibrationSampler._integrate_batch_support(x_grid, density, sample_lengths)
-
-        if not np.all(np.isfinite(areas)) or np.any(areas <= 0.0):
-            invalid = np.flatnonzero((~np.isfinite(areas)) | (areas <= 0.0))
-            raise RuntimeError(
-                "Generated phonon-density batch contains non-positive or "
-                f"non-finite integrals at rows {invalid.tolist()}."
-            )
-
-        if normalize:
-            density /= areas[:, None]
+        interval_widths = VibrationSampler._validate_batch_layout(x_grid, density, sample_lengths)
+        normalize_batch_support(density, sample_lengths, interval_widths, normalize=normalize)
 
         return SpectrumBatch(
             energy_grid=x_grid,
@@ -1156,7 +1146,7 @@ class VibrationSampler:
         )
 
     @staticmethod
-    def _validate_batch_layout(x_grid, density, sample_lengths) -> None:
+    def _validate_batch_layout(x_grid, density, sample_lengths) -> np.ndarray:
         """Validate the grid and physical support of a generated batch.
 
         Parameters
@@ -1168,10 +1158,15 @@ class VibrationSampler:
         sample_lengths : numpy.ndarray
             Number of valid grid points per sample row.
 
+        Returns
+        -------
+        numpy.ndarray
+            Shared interval widths in eV for trapezoidal integration.
+
         Raises
         ------
         RuntimeError
-            If the grid, row lengths, or density values are invalid.
+            If the grid, row lengths, or density shape are invalid.
         """
         if x_grid.ndim != 1 or x_grid.size < 2:
             raise RuntimeError(
@@ -1179,7 +1174,8 @@ class VibrationSampler:
             )
         if not np.all(np.isfinite(x_grid)):
             raise RuntimeError("Generated batch energy grid contains NaN or infinite values.")
-        if np.any(x_grid < 0.0) or np.any(np.diff(x_grid) <= 0.0):
+        interval_widths = np.diff(x_grid)
+        if np.any(x_grid < 0.0) or np.any(interval_widths <= 0.0):
             raise RuntimeError(
                 "Generated batch energy grid must be strictly increasing and "
                 "non-negative."
@@ -1200,43 +1196,7 @@ class VibrationSampler:
             raise RuntimeError(
                 "Generated sample support lengths lie outside the canonical grid."
             )
-        if not np.all(np.isfinite(density)):
-            raise RuntimeError(
-                "Generated phonon-density batch contains NaN or infinite values."
-            )
-        if np.any(density < 0.0):
-            raise RuntimeError(
-                "Generated phonon-density batch contains negative values."
-            )
-
-    @staticmethod
-    def _integrate_batch_support(x_grid, density, sample_lengths) -> np.ndarray:
-        """Zero padded cells and integrate each row over its physical support.
-
-        Parameters
-        ----------
-        x_grid : numpy.ndarray
-            Shared energy grid in eV.
-        density : numpy.ndarray
-            Density matrix on the shared energy grid.
-        sample_lengths : numpy.ndarray
-            Number of valid grid points per sample row.
-
-        Returns
-        -------
-        numpy.ndarray
-            Trapezoidal integral of each density row.
-        """
-        padding = np.arange(x_grid.size)[None, :] >= sample_lengths[:, None]
-        density[padding] = 0.0
-
-        interval_areas = density[:, :-1] + density[:, 1:]
-        # Exclude intervals with a padded right endpoint, including the first
-        # interval past the physical support where the left density can be nonzero.
-        interval_areas[padding[:, 1:]] = 0.0
-        interval_areas *= 0.5
-        interval_areas *= np.diff(x_grid)
-        return np.sum(interval_areas, axis=1)
+        return interval_widths
 
     def _perturb_single_sample_arrays(
         self,
