@@ -193,51 +193,6 @@ def _modify_writer_copy_inplace(writer_copy: LeaprFile, spectrum: np.ndarray) ->
 
 
 
-def _interpolate_and_normalize(
-    leapr_file: LeaprFile,
-    spectrum: PhononSpectra,
-    target_grid: np.ndarray | None = None,
-) -> np.ndarray:
-    """Map a TARA spectrum onto the selected LEAPR grid and normalize it.
-
-    Parameters
-    ----------
-    leapr_file : LeaprFile
-        Parsed LEAPR object providing the default target grid.
-    spectrum : PhononSpectra
-        Source phonon spectrum with energy coordinates in eV.
-    target_grid : numpy.ndarray or None, optional
-        Target energy grid in eV. Defaults to the grid of the first
-        positive-temperature block in ``leapr_file``.
-
-    Returns
-    -------
-    numpy.ndarray
-        Density in inverse eV on the target grid, normalized to unit
-        trapezoidal integral. Interpolation is linear with zero density
-        outside the source grid.
-
-    Raises
-    ------
-    LeaprFormatError
-        If the interpolated area is nonpositive or nonfinite.
-    """
-    target_grid = np.asarray(
-        leapr_file.first_positive_energy_grid if target_grid is None else target_grid,
-        dtype=np.float64,
-    )
-    interpolated = np.interp(
-        target_grid,
-        np.asarray(spectrum.energy_grid, dtype=np.float64),
-        np.asarray(spectrum.density_values, dtype=np.float64),
-        left=0.0, right=0.0,
-    )
-    area = np.trapezoid(interpolated, target_grid)
-    if not np.isfinite(area) or area <= 0.0:
-        raise LeaprFormatError('Interpolated phonon spectrum must have positive finite area.')
-    return interpolated / area
-
-
 def inject_leapr_spectrum(
     leapr_obj: LeaprFile,
     spectrum: PhononSpectra,
@@ -374,8 +329,8 @@ def _prepare_continuous_export_block(source_block, spectrum):
     return source_block
 
 
-def _prepare_export_grid(source_block, spectrum, output_spacing_ev):
-    """Resolve the LEAPR output grid and propagate any spacing override.
+def _resample_export_spectrum(source_block, spectrum, output_spacing_ev):
+    """Resample the continuous density on the LEAPR output grid.
 
     Parameters
     ----------
@@ -388,8 +343,8 @@ def _prepare_export_grid(source_block, spectrum, output_spacing_ev):
 
     Returns
     -------
-    tuple of dict and numpy.ndarray
-        Block metadata and target energy grid in eV.
+    tuple of dict, numpy.ndarray, numpy.ndarray
+        Block metadata, target energies in eV, and interpolated density.
 
     Raises
     ------
@@ -405,10 +360,10 @@ def _prepare_export_grid(source_block, spectrum, output_spacing_ev):
         last_index = max(1, int(np.ceil(upper / spacing - 1e-12)))
         target_grid = np.arange(last_index + 1, dtype=float) * spacing
         source_block = {**source_block, 'delta': spacing}
-    target_grid, _ = resample_on_source_spacing(
+    target_grid, interpolated = resample_on_source_spacing(
         target_grid, spectrum.energy_grid, spectrum.density_values,
     )
-    return source_block, target_grid
+    return source_block, target_grid, interpolated
 
 
 def prepare_leapr_spectrum(
@@ -483,11 +438,15 @@ def prepare_leapr_spectrum(
             temperature=output_temperature,
         )
     source_block = _prepare_continuous_export_block(source_block, spectrum)
-    source_block, target_grid = _prepare_export_grid(source_block, spectrum, output_spacing_ev)
-    interpolated = _interpolate_and_normalize(leapr_file, spectrum, target_grid)
+    source_block, target_grid, interpolated = _resample_export_spectrum(
+        source_block, spectrum, output_spacing_ev,
+    )
+    area = np.trapezoid(interpolated, target_grid)
+    if not np.isfinite(area) or area <= 0.0:
+        raise LeaprFormatError('Interpolated phonon spectrum must have positive finite area.')
     first_pos_template = copy.deepcopy(source_block)
     return _create_first_writer_copy(
-        leapr_file, first_pos_template, interpolated, kwargs,
+        leapr_file, first_pos_template, interpolated / area, kwargs,
         temperature=output_temperature,
     )
 

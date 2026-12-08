@@ -125,6 +125,26 @@ def test_solid_discrete_mode_grid_covers_source_endpoint():
     assert prepared.first_positive_energy_grid[-1] >= source.first_positive_energy_grid[-1]
 
 
+def test_solid_continuous_export_interpolates_once(monkeypatch):
+    """Use the first interpolation for normalization and writer output."""
+    source = LeaprFile.from_file(str(FIXTURES / 'input_2.leapr'))
+    sample = PhononSpectra(source.pdos)
+    interpolate = np.interp
+    grids = []
+
+    def count_interpolation(grid, *args, **kwargs):
+        grids.append(grid)
+        return interpolate(grid, *args, **kwargs)
+
+    monkeypatch.setattr(np, 'interp', count_interpolation)
+    serialized = serialize_leapr_spectrum(
+        source, sample, material_state='solid', output_spacing_ev=0.0001,
+    )
+
+    assert serialized
+    assert len(grids) == 1
+
+
 def test_ace_config_and_batch_use_selected_reference(monkeypatch, tmp_path):
     """Exercise configured sampling, batch preflight, and worker decks without running NJOY."""
     graphite = LeaprFile.from_file(str(FIXTURES / 'input_2.leapr'))
