@@ -21,7 +21,7 @@ in meV, matching the existing sampler configuration.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -146,16 +146,11 @@ def _valley_search_window(x_grid, nominal_boundaries, boundary_idx, search_radiu
     if upper <= lower:
         return -1, -1
 
-    first = -1
-    last = -1
-    for grid_idx in range(n_grid):
-        x_value = x_grid[grid_idx]
-        if x_value >= lower and x_value <= upper:
-            if first < 0:
-                first = grid_idx
-            last = grid_idx
-
-    return first, last
+    first = np.searchsorted(x_grid, lower, side="left")
+    stop = np.searchsorted(x_grid, upper, side="right")
+    if first >= stop:
+        return -1, -1
+    return first, stop - 1
 
 
 @njit(inline="always")
@@ -969,18 +964,12 @@ def _shift_covering_segments(cover, shifts_eV, tolerance):
     return _merge_covering_segments(segments, tolerance)
 
 
-def _gaussian_smooth(
-    y_density: np.ndarray,
-    sigma_eV: float,
-    dx: float,
-) -> np.ndarray:
+def _gaussian_smoothing_kernel(sigma_eV: float, dx: float) -> np.ndarray | None:
     """
-    Smooth the spectrum for robust valley detection.
+    Prepare the Gaussian weights for valley detection.
 
     Parameters
     ----------
-    y_density : numpy.ndarray
-        Input spectrum.
     sigma_eV : float
         Gaussian standard deviation in eV.
     dx : float
@@ -988,25 +977,33 @@ def _gaussian_smooth(
 
     Returns
     -------
-    numpy.ndarray
-        Smoothed spectrum.
+    numpy.ndarray or None
+        Normalized weights, or None when smoothing is disabled.
     """
     if sigma_eV <= 0.0:
-        return np.asarray(y_density, dtype=float).copy()
+        return None
 
     sigma_points = sigma_eV / dx
 
     if sigma_points < 0.5:
-        return np.asarray(y_density, dtype=float).copy()
+        return None
 
     radius = max(1, int(np.ceil(4.0 * sigma_points)))
     offsets = np.arange(-radius, radius + 1, dtype=float)
     kernel = np.exp(-0.5 * (offsets / sigma_points) ** 2)
     kernel /= np.sum(kernel)
+    return kernel
 
-    # Pad the batch representation without changing the physical support of individual samples.
+
+def _gaussian_smooth(y_density: np.ndarray, kernel: np.ndarray | None) -> np.ndarray:
+    """Apply prepared weights to one spectrum with edge padding."""
+    values = np.asarray(y_density, dtype=float)
+    if kernel is None:
+        return values.copy()
+
+    radius = (kernel.size - 1) // 2
     padded = np.pad(
-        np.asarray(y_density, dtype=float),
+        values,
         (radius, radius),
         mode="edge",
     )
@@ -1019,6 +1016,8 @@ def _snap_boundaries_to_valleys(
     nominal_boundaries: np.ndarray,
     search_radius_eV: float,
     smoothing_eV: float,
+    *,
+    prepare_kernel=_gaussian_smoothing_kernel,
 ) -> np.ndarray:
     """
     Move internal boundaries toward nearby spectral valleys.
@@ -1035,6 +1034,8 @@ def _snap_boundaries_to_valleys(
         Maximum displacement allowed for each boundary.
     smoothing_eV : float
         Smoothing scale used only during valley detection.
+    prepare_kernel : callable, optional
+        Prepare Gaussian weights, with optional reuse across spectra.
 
     Returns
     -------
@@ -1045,11 +1046,7 @@ def _snap_boundaries_to_valleys(
         return nominal_boundaries.copy()
 
     dx = _mean_dx(x_grid)
-    y_smooth = _gaussian_smooth(
-        y_density=y_density,
-        sigma_eV=smoothing_eV,
-        dx=dx,
-    )
+    y_smooth = _gaussian_smooth(y_density, prepare_kernel(smoothing_eV, dx))
     # The search contains nested domain/grid loops and is executed for every
     # translated sample, so keep it in compiled numerical code.
     return _snap_boundaries_kernel(
@@ -1675,7 +1672,7 @@ def build_translation_plan(
 def _translation_diagnostics(
     x_grid, y_density, segments, *, snap_boundaries_to_valleys,
     valley_search_radius_meV, valley_smoothing_meV, reconstruction_guard_meV,
-    shift_guard_factor, min_guard_points,
+    shift_guard_factor, min_guard_points, prepare_kernel=_gaussian_smoothing_kernel,
 ) -> TranslationDiagnostics:
     """Calculate the valley and guard geometry for one amplitude-modified spectrum.
 
@@ -1695,6 +1692,8 @@ def _translation_diagnostics(
         Factor relating each guard to its neighboring relative shift.
     min_guard_points : int
         Minimum number of grid intervals removed beside each boundary.
+    prepare_kernel : callable, optional
+        Prepare Gaussian weights when the sample needs valley search.
 
     Returns
     -------
@@ -1719,6 +1718,7 @@ def _translation_diagnostics(
                 0.0,
                 float(valley_smoothing_meV) / 1000.0,
             ),
+            prepare_kernel=prepare_kernel,
         )
     else:
         effective_boundaries = nominal_boundaries.copy()
@@ -2457,6 +2457,8 @@ def apply_spatial_warp_batch(
 
     _validate_translation_batch(x_grid, y_density, shifts, boundaries)
 
+    # Construct the weights lazily and reuse them only within this batch.
+    prepare_kernel = lru_cache(maxsize=1)(_gaussian_smoothing_kernel)
     plan = partial(
         _translation_diagnostics,
         x_grid=x_grid,
@@ -2466,6 +2468,7 @@ def apply_spatial_warp_batch(
         reconstruction_guard_meV=reconstruction_guard_meV,
         shift_guard_factor=shift_guard_factor,
         min_guard_points=min_guard_points,
+        prepare_kernel=prepare_kernel,
     )
     dx = abs(_mean_dx(x_grid))
     node_sets, sample_lengths, max_nodes, max_sample_length = _plan_translation_rows(

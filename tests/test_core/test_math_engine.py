@@ -11,6 +11,7 @@ from core.math_engine.diffeomorphic import (
 )
 from core.math_engine.fast_amplitude import FastAmplitudePerturber
 from core.math_engine.segment_translation import (
+    _valley_search_window,
     apply_spatial_warp as apply_segment_translation,
     apply_spatial_warp_batch as apply_segment_translation_batch,
 )
@@ -209,8 +210,18 @@ def test_spatial_batch_zero_shift_is_exact_identity():
         np.testing.assert_array_equal(lengths, np.full(2, x_grid.size))
 
 
-def test_crossfade_reuses_cover_and_skips_masks_for_batch(monkeypatch):
-    """Reuse the source layout while honoring each row's shifts and valleys."""
+@pytest.mark.parametrize(
+    "boundary, radius, expected",
+    [(0.5, 0.25, (2, 4)), (0.25, 0.0625, (2, 2)), (0.375, 0.0625, (-1, -1))],
+)
+def test_crossfade_valley_window_preserves_inclusive_bounds(boundary, radius, expected):
+    """Keep exact endpoints and empty windows on a nonuniform grid."""
+    grid = np.array([0.0, 0.125, 0.25, 0.5, 0.75, 1.0, 1.25])
+    assert _valley_search_window(grid, np.array([boundary]), 0, radius, 0.125) == expected
+
+
+def test_crossfade_reuses_cover_and_gaussian_weights_for_batch(monkeypatch):
+    """Reuse batch setup while honoring each row's shifts and valleys."""
     from core.math_engine import segment_translation
 
     energy, density = _spectrum()
@@ -233,24 +244,32 @@ def test_crossfade_reuses_cover_and_skips_masks_for_batch(monkeypatch):
     assert masks.shape == (len(segments), energy.size)
     assert len(diagnostics.effective_boundaries) == len(segments) - 1
 
-    prepare = segment_translation._prepare_covering_segments
-    calls = []
+    prepare_cover = segment_translation._prepare_covering_segments
+    prepare_kernel = segment_translation._gaussian_smoothing_kernel
+    cover_calls = []
+    kernel_calls = []
 
     def record_cover(*args, **kwargs):
         """Count creations of the shared domain layout."""
-        calls.append(None)
-        return prepare(*args, **kwargs)
+        cover_calls.append(None)
+        return prepare_cover(*args, **kwargs)
+
+    def record_kernel(sigma_eV, dx):
+        """Count preparations of the shared smoothing weights."""
+        kernel_calls.append((sigma_eV, dx))
+        return prepare_kernel(sigma_eV, dx)
 
     def unexpected_masks(*args, **kwargs):
         """Fail if the batch evaluator requests unused diagnostics."""
         raise AssertionError("Batch reconstruction does not need trusted masks.")
 
     monkeypatch.setattr(segment_translation, "_prepare_covering_segments", record_cover)
+    monkeypatch.setattr(segment_translation, "_gaussian_smoothing_kernel", record_kernel)
     monkeypatch.setattr(segment_translation, "_trusted_segment_masks", unexpected_masks)
     grid, batch, lengths = apply_segment_translation_batch(
         energy, densities, boundaries, shifts, freeze_origin=False,
     )
-    assert len(calls) == 1
+    assert len(cover_calls) == len(kernel_calls) == 1
     for row, (expected_grid, expected_density) in enumerate(scalar):
         length = lengths[row]
         assert length == expected_grid.size
