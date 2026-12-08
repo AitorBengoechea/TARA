@@ -4,8 +4,11 @@ Batch orchestrator for high-throughput NCrystal ENDF generation.
 import logging
 import csv
 from fractions import Fraction
+from functools import partial
 from math import lcm
 import json
+from threading import local
+from uuid import uuid4
 import warnings
 
 import numpy as np
@@ -24,6 +27,20 @@ from input_output.ncrystal.writer import NCrystalWriter  # Assuming this maps to
 from core.data.input_pdos import PhononSpectra
 
 logger = logging.getLogger(__name__)
+_solid_template_cache = local()
+
+
+def _solid_template_processor(base_ncmat_file, temperature, batch_id):
+    """Reuse a prepared solid template on one worker within one batch."""
+    key = (batch_id, base_ncmat_file, temperature)
+    cached = getattr(_solid_template_cache, "entry", None)
+    if batch_id is not None and cached is not None and cached[0] == key:
+        return cached[1]
+
+    processor = NcrystalProcessor(base_ncmat_file=base_ncmat_file, temperature=temperature)
+    if batch_id is not None:
+        _solid_template_cache.entry = (key, processor)
+    return processor
 
 
 class NcrystalBatchOrchestrator:
@@ -61,8 +78,8 @@ class NcrystalBatchOrchestrator:
 
         When requested, ``ensemble.reference`` is saved as ``sample_000``;
         stochastic ``ensemble[i]`` is saved as ``sample_{i+1:03d}``. Each
-        task owns its own NCrystal processor and temporary NCMAT, so tasks
-        may execute in independent joblib worker processes.
+        worker reuses its prepared NCrystal template within the batch. Each
+        sample uses a clone of the template and its own temporary NCMAT.
 
         Use ``NcrystalBatchOrchestrator(n_jobs=1)`` for sequential execution,
         ``n_jobs=2`` for two workers, or ``n_jobs=-1`` for the
@@ -121,7 +138,7 @@ class NcrystalBatchOrchestrator:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         results = run_parallel(
-            self._generate_tape_from_template,
+            partial(self._generate_tape_from_template, batch_id=uuid4().hex),
             self._template_generation_calls(
                 ensemble=ensemble,
                 output_dir=out_dir,
@@ -419,6 +436,8 @@ class NcrystalBatchOrchestrator:
         temperature: float,
         atom_label: str,
         elastic_mode: str,
+        *,
+        batch_id: str | None = None,
     ):
         """Generate one tape, isolated from the other parallel workers.
 
@@ -440,6 +459,8 @@ class NcrystalBatchOrchestrator:
             Target NCrystal element or isotope label.
         elastic_mode : str
             Configured elastic scattering mode.
+        batch_id : str or None, optional
+            Identifier restricting prepared template reuse to the current batch.
 
         Returns
         -------
@@ -449,10 +470,7 @@ class NcrystalBatchOrchestrator:
         processor = None
         state = None
         try:
-            processor = NcrystalProcessor(
-                base_ncmat_file=base_ncmat_file,
-                temperature=temperature,
-            )
+            processor = _solid_template_processor(base_ncmat_file, temperature, batch_id)
             state = processor.create_analysis_state(
                 sample_index=sample_index,
                 spectrum=spectrum,
