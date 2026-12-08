@@ -1,8 +1,11 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from core.math_engine.bspline_fit import BsplineAmplitudePerturber, BsplineFitter
 from core.math_engine.diffeomorphic import (
+    _build_monotonic_displacement_rows,
+    _write_candidate_map,
     apply_spatial_warp as apply_diffeomorphic_warp,
     apply_spatial_warp_batch as apply_diffeomorphic_warp_batch,
 )
@@ -95,6 +98,54 @@ def test_diffeomorphic_batch_matches_scalar_reference():
         # Check the expected numerical agreement within the declared tolerance.
         np.testing.assert_allclose(batch[sample_index, :n_points], scalar_density, rtol=1e-10, atol=1e-12)
         assert output_grid[0] == 0.0
+
+
+@pytest.mark.parametrize("freeze_origin, first_valid_attempt", [(False, 3), (True, None)])
+def test_diffeomorphic_batch_widens_overlapping_transitions(freeze_origin, first_valid_attempt):
+    """Check the first accepted map and the last map when widening fails."""
+    dx = 1e-4
+    grid = np.arange(-600, 1700) * dx
+    positions = np.array([0.0, 0.0007, 0.001])
+    jumps = np.array([-0.02, -0.03, -0.03])
+    atol = 1e-14
+    max_distortion = 0.5
+
+    expected = np.empty_like(grid)
+    width_scale = 1.0
+    for attempt in range(1, (first_valid_attempt or 20) + 1):
+        monotonic = _write_candidate_map(
+            grid, positions, jumps, freeze_origin, atol,
+            4.0 * dx, max_distortion, width_scale, expected,
+        )
+        assert monotonic == (attempt == first_valid_attempt)
+        width_scale *= 1.35
+
+    mapped, valid = _build_monotonic_displacement_rows(
+        grid, positions, jumps[None, :], freeze_origin, atol, dx, max_distortion,
+    )
+
+    assert valid.tolist() == [first_valid_attempt is not None]
+    assert mapped[0].tobytes() == expected.tobytes()
+    if freeze_origin:
+        np.testing.assert_array_equal(mapped[0, grid <= 0.0], grid[grid <= 0.0])
+
+
+def test_diffeomorphic_batch_preserves_small_jump_cutoff():
+    """Check that only a jump strictly above the cutoff affects the map."""
+    dx = 1e-4
+    grid = np.arange(-2, 3) * dx
+    positions = np.array([-0.01])
+    cutoff = 1e-15
+    above_cutoff = np.nextafter(cutoff, np.inf)
+    jumps = np.array([[cutoff], [above_cutoff]])
+
+    mapped, valid = _build_monotonic_displacement_rows(
+        grid, positions, jumps, False, 1e-14, dx, 0.5,
+    )
+
+    assert valid.tolist() == [True, True]
+    assert mapped[0].tobytes() == grid.tobytes()
+    assert mapped[1].tobytes() == (grid + above_cutoff).tobytes()
 
 
 def test_segment_translation_numba_batch_matches_scipy_scalar_reference():
