@@ -2,11 +2,39 @@
 Core data models for the processing domain.
 """
 from dataclasses import dataclass
+from inspect import signature
 from pathlib import Path
 from typing import Mapping
+import logging
 import math
 
 from common.validation import require_finite_positive
+
+
+logger = logging.getLogger(__name__)
+
+
+def _make_ace_endf_parser():
+    """Select a full ENDF parser with control-record validation enabled."""
+    import endf_parserpy
+
+    compiled = getattr(endf_parserpy, "EndfParserCpp", None)
+    if compiled is not None:
+        try:
+            supports_validation = "validate_control_records" in signature(compiled).parameters
+        except (TypeError, ValueError):
+            supports_validation = False
+        if supports_validation:
+            try:
+                parser = compiled(validate_control_records=True)
+            except ImportError as exc:
+                logger.debug("Compiled ENDF parser unavailable for ACE preflight: %s", exc)
+            else:
+                logger.debug("ACE preflight uses EndfParserCpp with control-record validation")
+                return parser
+
+    logger.debug("ACE preflight uses EndfParserPy")
+    return endf_parserpy.EndfParserPy()
 
 
 @dataclass
@@ -150,7 +178,7 @@ class AceGenerationConfig:
 
         Parameters
         ----------
-        parser : EndfParserPy
+        parser : EndfParserPy or EndfParserCpp
             ENDF parser instance.
         path : pathlib.Path
             Path to the ENDF file.
@@ -185,7 +213,7 @@ class AceGenerationConfig:
 
         Parameters
         ----------
-        parser : EndfParserPy
+        parser : EndfParserPy or EndfParserCpp
             ENDF parser instance.
         base_path : pathlib.Path
             Path to the base neutron evaluation.
@@ -221,7 +249,7 @@ class AceGenerationConfig:
 
         Parameters
         ----------
-        parser : EndfParserPy
+        parser : EndfParserPy or EndfParserCpp
             ENDF parser instance.
         sample_id : str
             Identifier of the thermal-scattering sample.
@@ -310,7 +338,7 @@ class AceGenerationConfig:
 
         Parameters
         ----------
-        parser : EndfParserPy
+        parser : EndfParserPy or EndfParserCpp
             ENDF parser instance.
         tsl_endf_files : Mapping[str, str]
             Mapping of sample identifiers to TSL ENDF file paths.
@@ -462,8 +490,6 @@ class AceGenerationConfig:
             If the processing options or ENDF metadata are invalid, or
             the TSL samples cannot share one configuration.
         """
-        from endf_parserpy import EndfParserPy
-
         cls._validate_ace_options(temperature, emax, nbin, tol)
         if not tsl_endf_files:
             raise ValueError("No thermal-scattering ENDF files were supplied.")
@@ -472,7 +498,7 @@ class AceGenerationConfig:
         if not base_path.is_file() or base_path.stat().st_size == 0:
             raise FileNotFoundError(f"Base ENDF evaluation is missing or empty: {base_path}")
 
-        parser = EndfParserPy()
+        parser = _make_ace_endf_parser()
         base_za, base_mat = cls._read_base_metadata(parser, base_path)
         tsl_mat, natom, lthr = cls._read_shared_tsl_metadata(
             parser, tsl_endf_files,
