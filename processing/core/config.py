@@ -2,39 +2,12 @@
 Core data models for the processing domain.
 """
 from dataclasses import dataclass
-from inspect import signature
 from pathlib import Path
 from typing import Mapping
-import logging
 import math
 
 from common.validation import require_finite_positive
-
-
-logger = logging.getLogger(__name__)
-
-
-def _make_ace_endf_parser():
-    """Select a full ENDF parser with control-record validation enabled."""
-    import endf_parserpy
-
-    compiled = getattr(endf_parserpy, "EndfParserCpp", None)
-    if compiled is not None:
-        try:
-            supports_validation = "validate_control_records" in signature(compiled).parameters
-        except (TypeError, ValueError):
-            supports_validation = False
-        if supports_validation:
-            try:
-                parser = compiled(validate_control_records=True)
-            except ImportError as exc:
-                logger.debug("Compiled ENDF parser unavailable for ACE preflight: %s", exc)
-            else:
-                logger.debug("ACE preflight uses EndfParserCpp with control-record validation")
-                return parser
-
-    logger.debug("ACE preflight uses EndfParserPy")
-    return endf_parserpy.EndfParserPy()
+from processing.validators.endf_validator import make_endf_parser as _make_ace_endf_parser
 
 
 @dataclass

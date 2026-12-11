@@ -104,6 +104,18 @@ can retain the signed table with `LASYM=1`. The compact representation
 needs its own physical checks against the captured kernel. Existing files
 require an explicit `liquid_options={"force": True}` to replace them.
 
+## Full ENDF validation
+
+Use `processing.validators.endf_validator.make_endf_parser()` when a caller
+needs the complete parsed ENDF mapping for its own downstream checks. The
+factory uses `EndfParserCpp(validate_control_records=True)` when supported,
+and otherwise selects `EndfParserPy` at construction. A parsing rejection is
+not retried through the fallback. `EndfValidator.validate_sab_tape()` reuses
+one parser per validator instance and still requires MF7/MT4 in a fully
+parsed tape; temperature validation remains a separate check. The ACE
+configuration factory uses the same parser selection. Validation checks file
+structure and required sections, not the physical accuracy of a scattering law.
+
 ## ACE handoff
 
 `AceGenerationConfig.from_endf` derives shared ACE settings from the base
