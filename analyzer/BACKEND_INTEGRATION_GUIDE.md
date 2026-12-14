@@ -209,6 +209,33 @@ NJOY are not checked. Native output trees and stdout are absent. The default,
 unprepared `runner.execute` calls, custom runner/parser types, and requests
 for scattering data retain the original native execution path.
 
+### Opt-in NJOY LEAPR-only scattering-law analysis
+
+For the built-in NJOY runner/parser pair, use:
+
+```python
+analyzer.compute(
+    runner_kwargs={"leapr_only_analysis": True, "selective_endf": True},
+    parser_kwargs={
+        "calc_sab": True,
+        "calc_xs_total": False,
+        "calc_xs_inelastic": False,
+        "calc_xs_elastic": False,
+    },
+)
+```
+
+The same sample-specific LEAPR module writes tape24, but neutron preprocessing
+and THERMR are not executed. The existing MF7 decoder, derived kinematics and
+optional spectrum thermodynamics are unchanged. The three native cross-section
+flags must explicitly be false; at least one supported MF7 observable must be
+requested. Defaults, custom adapters and unknown enabled calculation flags
+retain the complete native path. Results record `njoy_native_executed=True`
+and `njoy_thermr_executed=False`; no THERMR tape or MF3 cross sections exist.
+Source and Python deck validation are retained, but validation that requires
+the omitted native modules is not performed. NJOY-01 remains independently
+opt-in through `skip_native_thermodynamics`. ACE generation is unchanged.
+
 ## NJOY MF7/MT4 representation contract
 
 `NjoyParser` reads **LASYM** and **LLN** from the produced MF7/MT4 ENDF

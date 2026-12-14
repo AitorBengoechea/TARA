@@ -49,6 +49,8 @@ class NjoyParser(BaseTslParser):
         metadata = None
         if not getattr(engine, "native_execution", True):
             metadata = {"njoy_native_executed": False, "thermodynamics_source": "sampled_vdos"}
+        elif getattr(engine, "leapr_only", False):
+            metadata = {"njoy_native_executed": True, "njoy_thermr_executed": False}
         return PhysicsData(
             sample_index=sample_index, thermo=thermo, diff=diff, integ=integ, metadata=metadata,
         )

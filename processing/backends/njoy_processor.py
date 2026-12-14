@@ -22,7 +22,7 @@ from core.data.material_scattering import MaterialScatteringModel
 from input_output.leapr.core import LeaprFile
 from input_output.leapr.workflows import serialize_leapr_spectrum, serialize_leapr_material
 from processing.backends.njoy_executable import resolve_njoy_executable
-from processing.deck_builders.leapr_builder import build_analysis_deck
+from processing.deck_builders.leapr_builder import build_analysis_deck, build_leapr_deck_from_module
 
 
 @dataclass(frozen=True)
@@ -360,6 +360,7 @@ class NjoyProcessor:
         material_state: str | None = None,
         reference_temperature_k: float | None = None,
         _prepare_only: bool = False,
+        _leapr_only: bool = False,
     ) -> Iterator[NjoyExecution | None]:
         """Prepare and execute one Analyzer spectrum through NJOY transiently.
 
@@ -384,6 +385,8 @@ class NjoyProcessor:
         _prepare_only : bool, optional
             Internal Analyzer mode: validate serialization and deck preparation
             without executing NJOY or producing tapes.
+        _leapr_only : bool, optional
+            Internal Analyzer mode: execute only the serialized LEAPR module.
 
         Yields
         ------
@@ -407,6 +410,7 @@ class NjoyProcessor:
         with self._execute_analysis_deck(
             leapr_module_text, temperature, thermr_emax, thermr_tol, thermr_nbin,
             **({"_prepare_only": True} if _prepare_only else {}),
+            **({"_leapr_only": True} if _leapr_only else {}),
         ) as execution:
             yield execution
 
@@ -416,6 +420,7 @@ class NjoyProcessor:
         thermr_emax: float = 5.0, thermr_tol: float = 0.05,
         thermr_nbin: int = 16, export_full_spectra: bool = False,
         _prepare_only: bool = False,
+        _leapr_only: bool = False,
     ) -> Iterator[NjoyExecution | None]:
         """Execute LEAPR and THERMR with a complete sampled liquid material.
 
@@ -435,6 +440,8 @@ class NjoyProcessor:
             Write the full vibrational spectrum as a continuum.
         _prepare_only : bool, optional
             Internal Analyzer mode: validate material and deck without NJOY.
+        _leapr_only : bool, optional
+            Internal Analyzer mode: execute only the serialized LEAPR module.
 
         Yields
         ------
@@ -450,6 +457,7 @@ class NjoyProcessor:
         with self._execute_analysis_deck(
             module, temperature, thermr_emax, thermr_tol, thermr_nbin,
             **({"_prepare_only": True} if _prepare_only else {}),
+            **({"_leapr_only": True} if _leapr_only else {}),
         ) as execution:
             yield execution
 
@@ -474,7 +482,7 @@ class NjoyProcessor:
     @contextmanager
     def _execute_analysis_deck(
         self, leapr_module_text, temperature, thermr_emax, thermr_tol, thermr_nbin,
-        *, _prepare_only=False,
+        *, _prepare_only=False, _leapr_only=False,
     ):
         """Assemble and execute the common LEAPR and THERMR sequence.
 
@@ -512,14 +520,21 @@ class NjoyProcessor:
             thermr_natom=thermr_natom,
         )
 
-        if _prepare_only:
-            # Keep source, serializer and deck checks; only native validation
-            # and physical output generation are deliberately omitted.
+        if _prepare_only and _leapr_only:
+            raise ValueError("Preparation-only and LEAPR-only modes are mutually exclusive.")
+        if _prepare_only or _leapr_only:
+            # Keep the existing Python-side source and deck checks.
             source = Path(self.base_endf_file).resolve()
             require_existing_file(
                 source, message=f"NJOY input for tape20 not found at: {source}",
             )
-            yield None
+            if _prepare_only:
+                yield None
+                return
+            # The same serialized module writes tape24 without requiring a
+            # neutron evaluation or any THERMR intermediate tapes.
+            with self.execute(build_leapr_deck_from_module(leapr_module_text)) as execution:
+                yield execution
             return
 
         with self.execute(

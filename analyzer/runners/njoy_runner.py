@@ -83,10 +83,11 @@ class NjoyRunner(BaseRunner):
         return {**runner_kwargs, "_leapr_sections": tuple(sections)}
 
     def prepare_analysis_for_parser(self, runner_kwargs, parser_kwargs, parser):
-        """Prepare an opt-in spectrum-only path for the built-in thermo parser."""
+        """Resolve opt-in native execution reductions for the built-in parser."""
         options = dict(self.prepare_analysis(runner_kwargs, parser_kwargs))
         # Never retain a previously prepared policy for another parser/request.
         options.pop("_njoy_prepare_only", None)
+        options.pop("_njoy_leapr_only", None)
         if options.get("skip_native_thermodynamics") is True:
             from analyzer.parsers.njoy_parser import NjoyParser
 
@@ -101,6 +102,27 @@ class NjoyRunner(BaseRunner):
             )
             if thermo_only:
                 options["_njoy_prepare_only"] = True
+        if options.get("leapr_only_analysis") is True:
+            from analyzer.parsers.njoy_parser import NjoyParser
+
+            # Only known MF7-derived observables may use a LEAPR-only job.
+            # Cross-section defaults are True, so all three must be disabled.
+            mf7_flags = (
+                "calc_sab", "calc_dsf", "calc_scattering_kernel",
+                "calc_angular_distribution", "calc_cosine_distribution",
+                "calc_energy_distribution", "calc_ratios",
+            )
+            xs_flags = ("calc_xs_total", "calc_xs_inelastic", "calc_xs_elastic")
+            known = {"calc_thermodynamics", *mf7_flags, *xs_flags}
+            if (
+                type(self) is NjoyRunner and type(parser) is NjoyParser
+                and type(getattr(self, "processor", None)) is NjoyProcessor
+                and all(parser_kwargs.get(key, True) is False for key in xs_flags)
+                and any(parser_kwargs.get(key, False) is True for key in mf7_flags)
+                and all(value is False or (key in known and value is True)
+                        for key, value in parser_kwargs.items() if key.startswith("calc_"))
+            ):
+                options["_njoy_leapr_only"] = True
         return options
 
     def execute(
@@ -130,9 +152,10 @@ class NjoyRunner(BaseRunner):
         del sample_index  # Execution identity is owned by Processing.
         return self._execute_sample(
             spectrum, kwargs, prepare_only=kwargs.get("_njoy_prepare_only") is True,
+            leapr_only=kwargs.get("_njoy_leapr_only") is True,
         )
 
-    def _execute_sample(self, spectrum, kwargs, *, prepare_only=False):
+    def _execute_sample(self, spectrum, kwargs, *, prepare_only=False, leapr_only=False):
         """Prepare the sample and optionally execute and decode the native tapes."""
         leapr_options = {
             key: kwargs[key] for key in ("material_state", "reference_temperature_k") if key in kwargs
@@ -158,6 +181,7 @@ class NjoyRunner(BaseRunner):
             export_full_spectra=kwargs.get("export_full_spectra", False),
             **leapr_options,
             **({"_prepare_only": True} if prepare_only else {}),
+            **({"_leapr_only": True} if leapr_only else {}),
         ) as execution:
             if prepare_only:
                 if execution is not None:
@@ -184,6 +208,8 @@ class NjoyRunner(BaseRunner):
             thermr_tree = None
             # An absent THERMR tape leaves the LEAPR scattering law available for
             # parsing.
+            if leapr_only and execution.has_tape("tape26"):
+                raise RuntimeError("Unexpected THERMR tape in LEAPR-only analysis.")
             if execution.has_tape("tape26"):
                 thermr_tree = self.endf_parser.parsefile(
                     str(execution.tape_path("tape26")),
@@ -201,6 +227,7 @@ class NjoyRunner(BaseRunner):
             leapr_tree=leapr_tree,
             thermr_tree=thermr_tree,
             njoy_output_text=stdout_text,
+            leapr_only=leapr_only,
         )
 
     def cleanup(self, runner_output: NjoyEngine) -> None:
