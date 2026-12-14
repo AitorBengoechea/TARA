@@ -97,6 +97,17 @@ The capture route uses the Linux/ELF NCrystal 4.4.6 legacy constructor ABI.
 The [Analyzer guide](../analyzer/BACKEND_INTEGRATION_GUIDE.md) describes the
 normalization and observable scope.
 
+## Native liquid cross sections and final states
+
+`NcrystalProcessor.native_cross_sections` sends an aligned, contiguous
+float64 energy array to the verified NCrystal 4.4.6 Scatter array API.
+`native_final_states` uses `sampleScatterIsotropic(E, repeat=n_events)` at
+one incident energy on the existing Scatter object. Both retain input and
+output order, units and physical validation. Other native versions and
+scalar-only adapters keep the original scalar loops. Native failures are
+not retried, especially after potential RNG consumption. No seed, cache,
+material initialization, output format or liquid physics policy changes.
+
 ## Batch MF7 export
 
 `NjoyBatchOrchestrator.generate_ensemble_sab_tapes` writes the reference and

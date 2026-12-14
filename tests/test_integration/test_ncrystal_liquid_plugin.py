@@ -41,3 +41,47 @@ def test_actual_native_plugin_scattering(liquids_plugin):
     assert eo.shape == mu.shape == (40,)
     assert np.isfinite(eo).all() and (eo >= 0).all()
     assert (np.abs(mu) <= 1).all()
+
+
+def _assert_native_batch_parity(NC, path, temperature):
+    """Compare actual scalar and batched physics and the following RNG stream."""
+    import pytest
+    from processing.backends.ncrystal_processor import NcrystalProcessor, NCrystalNativeState
+
+    if NC.__version__ != "4.4.6":
+        pytest.skip("NC-03 native batching is enabled only on the audited NCrystal 4.4.6 API.")
+    cfg = f"{path};temp={temperature}K"
+    scalar = NC.createScatterIndependentRNG(cfg, seed=260214)
+    vector = NC.createScatterIndependentRNG(cfg, seed=260214)
+    state = NCrystalNativeState(cfgstr=cfg, scatter=vector)
+    assert NcrystalProcessor._supports_native_batch(vector)
+    for energies in (np.array([.0253]), np.geomspace(1e-5, .2, 30)[::-2],
+                     np.array([.1, .0253, .1, 1e-5])):
+        expected = np.array([scalar.crossSectionIsotropic(float(e)) for e in energies])
+        actual = NcrystalProcessor.native_cross_sections(state, energies)
+        np.testing.assert_array_equal(actual, expected)
+        assert actual.tobytes() == expected.tobytes()
+    for energy in (1e-4, .0253, .1):
+        for count in (1, 1000):
+            assert scalar.getRNGState() is not None
+            assert scalar.getRNGState() == vector.getRNGState()
+            expected = np.asarray([scalar.sampleScatterIsotropic(energy) for _ in range(count)])
+            eout, mu = NcrystalProcessor.native_final_states(state, energy, count)
+            assert eout.tobytes() == expected[:, 0].tobytes()
+            assert mu.tobytes() == np.clip(expected[:, 1], -1, 1).tobytes()
+            assert scalar.getRNGState() == vector.getRNGState()
+            assert scalar.sampleScatterIsotropic(energy) == vector.sampleScatterIsotropic(energy)
+            assert scalar.getRNGState() == vector.getRNGState()
+
+
+def test_live_liquid_native_batch_exact_parity(liquids_plugin):
+    path = Path(__file__).parents[1] / 'fixtures' / 'liquid_water_295K_illustrative.ncmat'
+    _assert_native_batch_parity(liquids_plugin, path, 295)
+
+
+def test_live_solid_native_batch_exact_parity():
+    import pytest
+    NC = pytest.importorskip("NCrystal")
+    fixtures = Path(__file__).parents[1] / 'fixtures'
+    for name in ('C_sg194_pyrolytic_graphite.ncmat', 'ncrystal_tsl_HinCH2.ncmat'):
+        _assert_native_batch_parity(NC, fixtures / name, 293.6)

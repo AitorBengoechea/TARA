@@ -1100,6 +1100,16 @@ class NcrystalProcessor:
         return NCrystalNativeState(cfgstr=cfg, scatter=scatter)
 
     @staticmethod
+    def _supports_native_batch(scatter) -> bool:
+        """Use the audited array API only for a genuine NCrystal handle.
+
+        Scalar-only adapters and unverified native versions retain their
+        existing execution path. Never retry a failed native batch call.
+        """
+        return (getattr(NC, "__version__", None) == "4.4.6"
+                and type(scatter) is getattr(NC, "Scatter", None))
+
+    @staticmethod
     def native_cross_sections(state: "NCrystalNativeState", incident_energies_ev) -> np.ndarray:
         """Return native NCrystal scattering cross sections (barn per atom).
 
@@ -1125,8 +1135,15 @@ class NcrystalProcessor:
                     if getattr(scatter, name, None) is not None), None)
         if api is None:
             raise RuntimeError("NCrystal scatter object has no usable cross-section API.")
-        values = np.asarray([float(api(float(e))) for e in energies])
-        if not np.isfinite(values).all() or np.any(values < 0):
+        if NcrystalProcessor._supports_native_batch(scatter):
+            # The native bridge reads a double pointer, not NumPy strides.
+            # Keep arbitrary input order, including repeated energies.
+            native_grid = np.require(energies, dtype=np.float64, requirements=("C", "A"))
+            values = np.asarray(api(native_grid), dtype=float)
+        else:
+            values = np.asarray([float(api(float(e))) for e in energies])
+        if (values.shape != energies.shape or not np.isfinite(values).all()
+                or np.any(values < 0)):
             raise RuntimeError("NCrystal returned invalid cross sections.")
         return values
 
@@ -1155,18 +1172,29 @@ class NcrystalProcessor:
         sampler = getattr(state.scatter, "sampleScatterIsotropic", None)
         if sampler is None:
             raise RuntimeError("NCrystal scatter object lacks isotropic sampling.")
-        eout, cosine = np.empty(n_events), np.empty(n_events)
-        for index in range(n_events):
-            event = sampler(float(incident_energy_ev))
-            if hasattr(event, "ekin") and hasattr(event, "mu"):
-                eo, mu = event.ekin, event.mu
-            else:
-                try:
-                    eo, mu = event
-                except (TypeError, ValueError) as exc:
-                    raise RuntimeError("Unexpected NCrystal event response.") from exc
-            eout[index], cosine[index] = float(eo), float(mu)
-        if (not np.isfinite(eout).all() or not np.isfinite(cosine).all()
+        if NcrystalProcessor._supports_native_batch(state.scatter):
+            # At one fixed incident energy, native repeat preserves event order
+            # and consumes the existing RNG stream. Never retry after failure.
+            event = sampler(float(incident_energy_ev), repeat=n_events)
+            try:
+                eo, mu = event
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError("Unexpected NCrystal event response.") from exc
+            eout, cosine = np.asarray(eo, dtype=float), np.asarray(mu, dtype=float)
+        else:
+            eout, cosine = np.empty(n_events), np.empty(n_events)
+            for index in range(n_events):
+                event = sampler(float(incident_energy_ev))
+                if hasattr(event, "ekin") and hasattr(event, "mu"):
+                    eo, mu = event.ekin, event.mu
+                else:
+                    try:
+                        eo, mu = event
+                    except (TypeError, ValueError) as exc:
+                        raise RuntimeError("Unexpected NCrystal event response.") from exc
+                eout[index], cosine[index] = float(eo), float(mu)
+        if (eout.shape != (n_events,) or cosine.shape != (n_events,)
+                or not np.isfinite(eout).all() or not np.isfinite(cosine).all()
                 or np.any(eout < 0) or np.any(np.abs(cosine) > 1.0000001)):
             raise RuntimeError("NCrystal returned nonphysical final states.")
         return eout, np.clip(cosine, -1, 1)
