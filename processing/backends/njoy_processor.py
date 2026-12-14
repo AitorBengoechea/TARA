@@ -359,7 +359,8 @@ class NjoyProcessor:
         export_full_spectra: bool = False,
         material_state: str | None = None,
         reference_temperature_k: float | None = None,
-    ) -> Iterator[NjoyExecution]:
+        _prepare_only: bool = False,
+    ) -> Iterator[NjoyExecution | None]:
         """Prepare and execute one Analyzer spectrum through NJOY transiently.
 
         Parameters
@@ -380,11 +381,14 @@ class NjoyProcessor:
             Fixed-reference solid, exact-tabulated liquid, or legacy selection.
         reference_temperature_k : float or None, optional
             Source card label in kelvin for the fixed-solid pathway.
+        _prepare_only : bool, optional
+            Internal Analyzer mode: validate serialization and deck preparation
+            without executing NJOY or producing tapes.
 
         Yields
         ------
-        Iterator[NjoyExecution]
-            Transient NJOY execution context.
+        NjoyExecution or None
+            Transient execution state, or None in preparation-only mode.
         """
         self._require_analysis_template()
         leapr_options = {}
@@ -402,6 +406,7 @@ class NjoyProcessor:
         )
         with self._execute_analysis_deck(
             leapr_module_text, temperature, thermr_emax, thermr_tol, thermr_nbin,
+            **({"_prepare_only": True} if _prepare_only else {}),
         ) as execution:
             yield execution
 
@@ -410,7 +415,8 @@ class NjoyProcessor:
         self, material: MaterialScatteringModel, *, temperature: float,
         thermr_emax: float = 5.0, thermr_tol: float = 0.05,
         thermr_nbin: int = 16, export_full_spectra: bool = False,
-    ) -> Iterator[NjoyExecution]:
+        _prepare_only: bool = False,
+    ) -> Iterator[NjoyExecution | None]:
         """Execute LEAPR and THERMR with a complete sampled liquid material.
 
         Parameters
@@ -427,11 +433,13 @@ class NjoyProcessor:
             THERMR angular bins.
         export_full_spectra : bool, optional
             Write the full vibrational spectrum as a continuum.
+        _prepare_only : bool, optional
+            Internal Analyzer mode: validate material and deck without NJOY.
 
         Yields
         ------
-        NjoyExecution
-            Transient output tapes, valid within this context.
+        NjoyExecution or None
+            Transient output tapes, or None in preparation-only mode.
         """
         self._require_analysis_template()
         # Material serialization preserves the sampled Card 13 coefficients.
@@ -441,6 +449,7 @@ class NjoyProcessor:
         )
         with self._execute_analysis_deck(
             module, temperature, thermr_emax, thermr_tol, thermr_nbin,
+            **({"_prepare_only": True} if _prepare_only else {}),
         ) as execution:
             yield execution
 
@@ -465,6 +474,7 @@ class NjoyProcessor:
     @contextmanager
     def _execute_analysis_deck(
         self, leapr_module_text, temperature, thermr_emax, thermr_tol, thermr_nbin,
+        *, _prepare_only=False,
     ):
         """Assemble and execute the common LEAPR and THERMR sequence.
 
@@ -501,6 +511,16 @@ class NjoyProcessor:
             thermr_icoh=thermr_icoh,
             thermr_natom=thermr_natom,
         )
+
+        if _prepare_only:
+            # Keep source, serializer and deck checks; only native validation
+            # and physical output generation are deliberately omitted.
+            source = Path(self.base_endf_file).resolve()
+            require_existing_file(
+                source, message=f"NJOY input for tape20 not found at: {source}",
+            )
+            yield None
+            return
 
         with self.execute(
             deck,

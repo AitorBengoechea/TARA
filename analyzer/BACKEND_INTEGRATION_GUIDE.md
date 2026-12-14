@@ -182,6 +182,33 @@ these optional backend arrays remain supported when their own grids are
 already valid for NCrystal.
 
 
+### Opt-in NJOY spectrum-only thermodynamics
+
+For the standard `NjoyRunner` and `NjoyParser` pair, explicitly request:
+
+```python
+analyzer.compute(
+    runner_kwargs={"skip_native_thermodynamics": True},
+    parser_kwargs={
+        "calc_thermodynamics": True,
+        "calc_xs_total": False,
+        "calc_xs_inelastic": False,
+        "calc_xs_elastic": False,
+    },
+)
+```
+
+All scattering-law and derived-observable flags must remain disabled.
+The runner retains the normal source initialization, LEAPR serialization,
+temperature/material checks and deck construction, but skips NJOY execution
+and ENDF output parsing. Thermodynamics still use the same sampled spectrum,
+temperature, mass and scalar kernels. Each result records
+`njoy_native_executed=False` and `thermodynamics_source="sampled_vdos"`.
+This is not a native NJOY validation: failures detectable only by running
+NJOY are not checked. Native output trees and stdout are absent. The default,
+unprepared `runner.execute` calls, custom runner/parser types, and requests
+for scattering data retain the original native execution path.
+
 ## NJOY MF7/MT4 representation contract
 
 `NjoyParser` reads **LASYM** and **LLN** from the produced MF7/MT4 ENDF

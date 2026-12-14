@@ -82,6 +82,27 @@ class NjoyRunner(BaseRunner):
             sections.append((7, 4))
         return {**runner_kwargs, "_leapr_sections": tuple(sections)}
 
+    def prepare_analysis_for_parser(self, runner_kwargs, parser_kwargs, parser):
+        """Prepare an opt-in spectrum-only path for the built-in thermo parser."""
+        options = dict(self.prepare_analysis(runner_kwargs, parser_kwargs))
+        # Never retain a previously prepared policy for another parser/request.
+        options.pop("_njoy_prepare_only", None)
+        if options.get("skip_native_thermodynamics") is True:
+            from analyzer.parsers.njoy_parser import NjoyParser
+
+            xs_flags = ("calc_xs_total", "calc_xs_inelastic", "calc_xs_elastic")
+            thermo_only = (
+                type(self) is NjoyRunner and type(parser) is NjoyParser
+                and type(getattr(self, "processor", None)) is NjoyProcessor
+                and parser_kwargs.get("calc_thermodynamics", True) is True
+                and all(parser_kwargs.get(key, True) is False for key in xs_flags)
+                and all(value is False for key, value in parser_kwargs.items()
+                        if key.startswith("calc_") and key != "calc_thermodynamics")
+            )
+            if thermo_only:
+                options["_njoy_prepare_only"] = True
+        return options
+
     def execute(
         self,
         sample_index: int,
@@ -107,7 +128,12 @@ class NjoyRunner(BaseRunner):
             Calculated result in the declared return type.
         """
         del sample_index  # Execution identity is owned by Processing.
+        return self._execute_sample(
+            spectrum, kwargs, prepare_only=kwargs.get("_njoy_prepare_only") is True,
+        )
 
+    def _execute_sample(self, spectrum, kwargs, *, prepare_only=False):
+        """Prepare the sample and optionally execute and decode the native tapes."""
         leapr_options = {
             key: kwargs[key] for key in ("material_state", "reference_temperature_k") if key in kwargs
         }
@@ -131,7 +157,20 @@ class NjoyRunner(BaseRunner):
             thermr_nbin=kwargs.get("thermr_nbin", 16),
             export_full_spectra=kwargs.get("export_full_spectra", False),
             **leapr_options,
+            **({"_prepare_only": True} if prepare_only else {}),
         ) as execution:
+            if prepare_only:
+                if execution is not None:
+                    raise RuntimeError("Unexpected native state in spectrum-only analysis.")
+                return NjoyEngine(
+                    base_endf_file=self.base_endf_file,
+                    temperature=self.temperature,
+                    mass_amu=self.mass_amu,
+                    energy_grid=pdos.energy_grid,
+                    pdos=pdos.density_values,
+                    leapr_tree=None,
+                    native_execution=False,
+                )
             # Read both tapes while the Processing context still owns the temporary
             # files.
             sections = kwargs.get("_leapr_sections")

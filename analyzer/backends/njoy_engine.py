@@ -47,3 +47,5 @@ class NjoyEngine:
     
     # Raw NJOY execution output for debugging or fallback text extraction
     njoy_output_text: Optional[str] = None
+    # False only for explicit spectrum-only analysis; no native tapes exist.
+    native_execution: bool = True

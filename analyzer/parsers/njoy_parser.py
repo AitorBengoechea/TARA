@@ -46,7 +46,12 @@ class NjoyParser(BaseTslParser):
         self._extract_cross_sections(engine, integ, **kwargs)
         self._extract_kinematics(engine, diff, integ, **kwargs)
 
-        return PhysicsData(sample_index=sample_index, thermo=thermo, diff=diff, integ=integ)
+        metadata = None
+        if not getattr(engine, "native_execution", True):
+            metadata = {"njoy_native_executed": False, "thermodynamics_source": "sampled_vdos"}
+        return PhysicsData(
+            sample_index=sample_index, thermo=thermo, diff=diff, integ=integ, metadata=metadata,
+        )
 
     def _extract_thermodynamics(self, engine: NjoyEngine) -> ThermodynamicsData:
         """Calculate thermodynamic observables from the evaluated spectrum.
