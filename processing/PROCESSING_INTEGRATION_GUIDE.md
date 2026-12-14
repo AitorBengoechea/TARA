@@ -108,6 +108,17 @@ scalar-only adapters keep the original scalar loops. Native failures are
 not retried, especially after potential RNG consumption. No seed, cache,
 material initialization, output format or liquid physics policy changes.
 
+For eligible single-species VDOS ensembles in multicomponent solids on
+NCrystal 4.4.6, the built-in Analyzer can execute bounded process-local
+blocks of up to four integral evaluations. Processing clears native caches
+at entry and exit (including exceptions) instead of discarding unchanged
+secondary-species data between samples. The actual written material is
+rechecked before reuse. Standalone calls, export, liquids, isolated species,
+legacy/direct modes, differential requests, explicit submission windows,
+thread-based/custom Joblib backends and small worker allocations retain the
+existing per-sample policy. Reference evaluation remains independent.
+No native objects or cache blocks are returned across worker boundaries.
+
 ## Batch MF7 export
 
 `NjoyBatchOrchestrator.generate_ensemble_sab_tapes` writes the reference and

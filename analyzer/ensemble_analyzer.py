@@ -3,10 +3,11 @@ Backend-agnostic ensemble orchestrator and statistical aggregator.
 """
 
 from dataclasses import fields, replace
+from itertools import batched
 import logging
 from typing import Any, Dict, List, Optional, Sequence, Union
 
-from parallel_execution import run_parallel
+from parallel_execution import resolve_n_jobs, run_parallel
 
 import numpy as np
 import pandas as pd
@@ -72,6 +73,16 @@ def _isolated_worker(
     finally:
         if runner_output is not None:
             runner.cleanup(runner_output)
+
+
+def _isolated_block(samples, runner, parser, runner_kwargs, parser_kwargs, retain_raw):
+    """Evaluate a bounded block with backend-owned resource cleanup."""
+    with runner.analysis_block():
+        return [
+            _isolated_worker(index, spectrum, runner, parser, runner_kwargs,
+                             parser_kwargs, retain_raw)
+            for index, spectrum in samples
+        ]
 
 
 class EnsembleAnalyzer:
@@ -479,6 +490,34 @@ class EnsembleAnalyzer:
         list of PhysicsData
             Results ordered by the original sample selection.
         """
+        # Do not reinterpret a user-specified sample submission window as a
+        # window of blocks. Keep independent calls for all other ensembles.
+        if (max_in_flight is None and type(self.ensemble) is SpectraEnsemble
+                and isinstance(self.runner, BaseRunner)):
+            block_size = self.runner.analysis_block_size(
+                runner_kwargs, parser_kwargs, self.parser,
+            )
+            if block_size > 1:
+                from joblib.parallel import get_active_backend
+                from joblib._parallel_backends import LokyBackend
+
+                # Native caches are process-global. Never share a cache block
+                # across Joblib threads or a custom execution backend.
+                if type(get_active_backend()[0]) is LokyBackend:
+                    workers = resolve_n_jobs(n_jobs)
+                    block_size = min(block_size, len(self.sample_indices) // workers)
+                    if block_size > 1:
+                        blocks = run_parallel(
+                            _isolated_block,
+                            (
+                                ((tuple((int(i), self.ensemble[int(i)]) for i in indices),
+                                  self.runner, self.parser, runner_kwargs, parser_kwargs,
+                                  retain_raw), {})
+                                for indices in batched(self.sample_indices, block_size)
+                            ),
+                            n_jobs=workers,
+                        )
+                        return [result for block in blocks for result in block]
         return run_parallel(
             _isolated_worker,
             (

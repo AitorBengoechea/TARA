@@ -7,6 +7,7 @@ as ``analyzer`` may compose these low-level capabilities without duplicating
 NCrystal API or file-management logic.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 import math
@@ -620,6 +621,7 @@ class NcrystalProcessor:
                                else normalize_active_species(active_species))
         self.temp_dir = Path(temp_dir) if temp_dir else Path(tempfile.gettempdir())
         self._base_composer = None
+        self._analysis_cache_active = False
 
         if (base_ncmat_file is None) != (temperature is None):
             raise ValueError(
@@ -643,11 +645,52 @@ class NcrystalProcessor:
         self._base_composer = NC.NCMATComposer.from_cfgstr(reading)
         self._base_composer.refine_crystal_structure(quiet=True)
 
+    def supports_analysis_cache(self, atom_label: Optional[str]) -> bool:
+        """Check whether unchanged secondary VDOS data can be reused safely.
+
+        Use the established NC-02 material eligibility check, and require
+        more than one species. A failed eligibility probe does not replace
+        normal sample validation or change the legacy error path.
+        """
+        if (NC.__version__ != "4.4.6" or self.active_species is not None
+                or self._base_composer is None or not atom_label):
+            return False
+        try:
+            if len(self._base_composer.get_labels()) < 2:
+                return False
+            reading = _ncmat_temperature_config(self.base_ncmat_file, self.temperature)
+            info = NC.createInfo(reading)
+            return (self._direct_analysis_target(reading, info, atom_label) is not None
+                    and len(info.dyninfos) > 1)
+        except Exception:
+            # This is only an optimization probe; actual native failures
+            # still propagate through create_analysis_state.
+            return False
+
+    @contextmanager
+    def analysis_cache_block(self):
+        """Retain native caches inside one isolated block of at most four samples.
+
+        The Analyzer owns block size and process isolation. Processing owns
+        cache invalidation; never retain the block's objects across tasks.
+        """
+        if self._analysis_cache_active:
+            raise RuntimeError("Nested NCrystal analysis cache blocks are unsupported.")
+        NC.clearCaches()
+        self._analysis_cache_active = True
+        try:
+            yield
+        finally:
+            self._analysis_cache_active = False
+            NC.clearCaches()
+
     def prepare_sample_material(
         self,
         sample_index: int,
         spectrum: Union[PhononSpectra, Dict[str, PhononSpectra]],
         atom_label: Optional[str] = None,
+        *,
+        _retain_native_cache: bool = False,
     ) -> Tuple[str, str, np.ndarray, np.ndarray]:
         """Prepare a transient NCMAT without loading native analysis objects.
 
@@ -660,6 +703,8 @@ class NcrystalProcessor:
         atom_label : str, optional
             Target element. Required for monoatomic inputs. For dictionaries,
             defaults to the first supplied label.
+        _retain_native_cache : bool, optional
+            Internal Analyzer block option; standalone and export calls clear.
 
         Returns
         -------
@@ -683,7 +728,11 @@ class NcrystalProcessor:
                 spectrum,
                 atom_label,
             )
-            self._write_analysis_material(composer, temp_filename, target_lbl)
+            if _retain_native_cache:
+                self._write_analysis_material(composer, temp_filename, target_lbl,
+                                              retain_native_cache=True)
+            else:
+                self._write_analysis_material(composer, temp_filename, target_lbl)
             return str(temp_filename), target_lbl, target_energy_grid, target_density
         except Exception:
             self.cleanup_analysis_file(str(temp_filename))
@@ -722,8 +771,12 @@ class NcrystalProcessor:
             Fully loaded in-memory NCrystal objects plus the temporary NCMAT
             path. The caller must later call :meth:`cleanup_analysis_file`.
         """
+        retain_cache = (self._analysis_cache_active and analysis_options is not None
+                        and analysis_options.selective and type(spectrum) is PhononSpectra
+                        and self.active_species is None and NC.__version__ == "4.4.6")
+        material_options = {"_retain_native_cache": True} if retain_cache else {}
         temp_filename, target_lbl, target_energy_grid, target_density = (
-            self.prepare_sample_material(sample_index, spectrum, atom_label)
+            self.prepare_sample_material(sample_index, spectrum, atom_label, **material_options)
         )
         try:
             reading = _ncmat_temperature_config(temp_filename, self.temperature)
@@ -736,6 +789,15 @@ class NcrystalProcessor:
                     and NC.__version__ == "4.4.6"):
                 info = NC.createInfo(reading)
                 target = self._direct_analysis_target(reading, info, target_lbl)
+                if retain_cache and (target is None or len(info.dyninfos) < 2):
+                    # Recheck the actual written material, not only the source
+                    # template. If its shape/configuration changed, restore
+                    # clear-per-sample behavior for the remainder of this block.
+                    self._analysis_cache_active = False
+                    del target, info
+                    NC.clearCaches()
+                    info = NC.createInfo(reading)
+                    target = self._direct_analysis_target(reading, info, target_lbl)
 
             neutron_mass_amu = physical_constants["neutron mass in u"][0]
             if target is None:
@@ -835,7 +897,8 @@ class NcrystalProcessor:
             return None
         return by_label.get(target_lbl)
 
-    def _write_analysis_material(self, composer, temp_filename, target_lbl):
+    def _write_analysis_material(self, composer, temp_filename, target_lbl, *,
+                                 retain_native_cache=False):
         """Write the temporary material and apply optional species isolation.
 
         Parameters
@@ -846,6 +909,8 @@ class NcrystalProcessor:
             Destination for the isolated material.
         target_lbl : str
             Target NCMAT species label.
+        retain_native_cache : bool, optional
+            Skip the per-file clear only inside an isolated Analyzer block.
         """
         if self.active_species is not None and target_lbl not in self.active_species:
             raise ValueError(
@@ -859,7 +924,8 @@ class NcrystalProcessor:
             ncmat_text = temp_filename.read_text(encoding="utf-8")
             isolated = isolate_ncmat_dyninfo(ncmat_text, self.active_species)
             temp_filename.write_text(isolated, encoding="utf-8")
-        NC.clearCaches()
+        if not retain_native_cache:
+            NC.clearCaches()
 
     @staticmethod
     def _load_scattering_components(reading, *, inelastic=True, elastic=True):

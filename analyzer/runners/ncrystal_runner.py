@@ -98,6 +98,29 @@ class NCrystalRunner(BaseRunner):
                 runner_kwargs = {"solid_analysis_mode": "selective", **runner_kwargs}
         return self.prepare_analysis(runner_kwargs, parser_kwargs)
 
+    def analysis_block_size(self, runner_kwargs, parser_kwargs, parser) -> int:
+        """Allow bounded native reuse only for audited integral solid analysis."""
+        if self.is_liquid or type(self) is not NCrystalRunner:
+            return 1
+        from analyzer.parsers.ncrystal_parser import NCrystalParser
+
+        options = runner_kwargs.get("_solid_analysis_options")
+        if (type(parser) is not NCrystalParser or options is None
+                or not options.selective or not (options.total or options.inelastic)):
+            return 1
+        differential_flags = (
+            "calc_gn", "calc_sab", "calc_dsf", "calc_scattering_kernel",
+            "calc_angular_distribution", "calc_cosine_distribution",
+            "calc_energy_distribution", "calc_ratios",
+        )
+        if any(parser_kwargs.get(flag, False) for flag in differential_flags):
+            return 1
+        return 4 if self.processor.supports_analysis_cache(runner_kwargs.get("atom_label")) else 1
+
+    def analysis_block(self):
+        """Delegate the native cache lifetime to the Processing owner."""
+        return self.processor.analysis_cache_block()
+
     def prepare_analysis(self, runner_kwargs, parser_kwargs):
         """Resolve solid native handles or liquid capture before dispatch.
 
