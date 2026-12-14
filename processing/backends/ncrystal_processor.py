@@ -623,6 +623,52 @@ class NcrystalProcessor:
         self._base_composer = NC.NCMATComposer.from_cfgstr(reading)
         self._base_composer.refine_crystal_structure(quiet=True)
 
+    def prepare_sample_material(
+        self,
+        sample_index: int,
+        spectrum: Union[PhononSpectra, Dict[str, PhononSpectra]],
+        atom_label: Optional[str] = None,
+    ) -> Tuple[str, str, np.ndarray, np.ndarray]:
+        """Prepare a transient NCMAT without loading native analysis objects.
+
+        Parameters
+        ----------
+        sample_index : int
+            Sample identifier used only for the temporary filename.
+        spectrum : PhononSpectra or dict of str to PhononSpectra
+            Spectrum or element-labelled spectra to inject into the base material.
+        atom_label : str, optional
+            Target element. Required for monoatomic inputs. For dictionaries,
+            defaults to the first supplied label.
+
+        Returns
+        -------
+        tuple of str, str, numpy.ndarray, numpy.ndarray
+            Temporary path, target label, and the injected VDOS energy grid
+            and density. The caller owns cleanup via :meth:`cleanup_analysis_file`.
+        """
+        if self._base_composer is None:
+            raise RuntimeError(
+                "Transient NCrystal analysis requires base_ncmat_file and "
+                "temperature when constructing NcrystalProcessor."
+            )
+
+        unique_id = uuid.uuid4().hex[:8]
+        temp_filename = self.temp_dir / f"pdos_{sample_index}_{unique_id}.ncmat"
+        composer = self._base_composer.clone()
+
+        try:
+            target_lbl, target_energy_grid, target_density = self._inject_spectra(
+                composer,
+                spectrum,
+                atom_label,
+            )
+            self._write_analysis_material(composer, temp_filename, target_lbl)
+            return str(temp_filename), target_lbl, target_energy_grid, target_density
+        except Exception:
+            self.cleanup_analysis_file(str(temp_filename))
+            raise
+
     def create_analysis_state(
         self,
         sample_index: int,
@@ -652,24 +698,10 @@ class NcrystalProcessor:
             Fully loaded in-memory NCrystal objects plus the temporary NCMAT
             path. The caller must later call :meth:`cleanup_analysis_file`.
         """
-        if self._base_composer is None:
-            raise RuntimeError(
-                "Transient NCrystal analysis requires base_ncmat_file and "
-                "temperature when constructing NcrystalProcessor."
-            )
-
-        unique_id = uuid.uuid4().hex[:8]
-        temp_filename = self.temp_dir / f"pdos_{sample_index}_{unique_id}.ncmat"
-        composer = self._base_composer.clone()
-
+        temp_filename, target_lbl, target_energy_grid, target_density = (
+            self.prepare_sample_material(sample_index, spectrum, atom_label)
+        )
         try:
-            target_lbl, target_energy_grid, target_density = self._inject_spectra(
-                composer,
-                spectrum,
-                atom_label,
-            )
-            self._write_analysis_material(composer, temp_filename, target_lbl)
-
             reading = _ncmat_temperature_config(temp_filename, self.temperature)
             mat = NC.load(reading)
             nuc_data = NuclearData(
@@ -847,6 +879,8 @@ class NcrystalProcessor:
         material_name: str,
         output_endf_path: str,
         elastic_mode: str = "mixed",
+        *,
+        expected_atom_label: Optional[str] = None,
     ) -> None:
         """Generate a persistent ENDF MF7 tape with ``ncmat2endf``.
 
@@ -865,6 +899,9 @@ class NcrystalProcessor:
             Permanent output ENDF path.
         elastic_mode : str, default="mixed"
             NCrystal elastic-mode setting.
+        expected_atom_label : str, optional
+            Require this element in the converter output summary before copying
+            the tape. Does not change the existing output-file selection.
         """
         ncmat_path = Path(ncmat_filepath)
         # Keep the legacy solid/mock API intact: test doubles may supply a
@@ -882,7 +919,7 @@ class NcrystalProcessor:
             try:
                 # Delegate thermal-scattering ENDF production to the supported NCrystal
                 # conversion interface.
-                ncmat2endf.ncmat2endf(
+                summary = ncmat2endf.ncmat2endf(
                     ncmat_cfg=ncmat_cfg,
                     material_name=material_name,
                     elastic_mode=elastic_mode,
@@ -890,6 +927,14 @@ class NcrystalProcessor:
                     outdir=tmp_dir,
                     verbosity=0,
                 )
+
+                if expected_atom_label is not None:
+                    # Preserve the element check previously provided by the
+                    # preliminary NuclearData.elements[target_lbl] lookup.
+                    if expected_atom_label not in {
+                        item["component"] for item in summary["files"]
+                    }:
+                        raise KeyError(expected_atom_label)
 
                 generated_file = Path(tmp_dir) / f"{material_name}.endf"
                 if not generated_file.exists():

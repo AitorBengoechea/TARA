@@ -36,8 +36,12 @@ The shared executable resolver checks for an executable file before launch.
 * persistent `ncmat2endf` ENDF generation.
 
 The solid processor supports both temporary Analyzer evaluation and
-persistent MF7 generation. The liquid capture backend has its own resource
-lifecycle.
+persistent MF7 generation. Both paths use `prepare_sample_material` for
+sample-specific NCMAT creation. The solid template exporter delegates native
+calculations directly to `generate_sab_tape`, while `create_analysis_state`
+additionally loads the Analyzer's material and `NuclearData` objects. The
+converter summary validates the requested element before the existing tape
+selection and copy. The liquid capture backend has its own resource lifecycle.
 
 
 ## NCrystal Analyzer two-grid contract (VDOS output vs internal analysis)
