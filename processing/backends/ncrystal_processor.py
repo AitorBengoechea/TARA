@@ -7,6 +7,7 @@ as ``analyzer`` may compose these low-level capabilities without duplicating
 NCrystal API or file-management logic.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 import math
@@ -39,6 +40,23 @@ from processing.backends.ncmat_isolation import isolate_ncmat_dyninfo, normalize
 MIN_NCRYSTAL_VDOS_ENERGY_EV = 1.0e-5
 
 
+@dataclass(frozen=True)
+class SolidAnalysisOptions:
+    """Native objects required by an opt-in solid Analyzer consumer.
+
+    The direct mode retains all material and component handles for isolating
+    the effect of replacing ENDF-oriented initialization. Selective mode
+    additionally omits unused handles and effective temperature evaluation.
+    """
+
+    selective: bool = True
+    thermodynamics: bool = True
+    total: bool = True
+    inelastic: bool = True
+    elastic: bool = True
+    absorption: bool = False
+
+
 @dataclass
 class NCrystalAnalysisState:
     """Loaded transient NCrystal state for downstream analysis.
@@ -51,8 +69,8 @@ class NCrystalAnalysisState:
         Atom label selected as the primary analysis target.
     mat : Any
         Loaded NCrystal material object.
-    nuc_data : Any
-        Loaded NCrystal ``NuclearData`` object.
+    nuc_data : Any or None
+        Loaded NCrystal ``NuclearData`` object for the legacy path.
     mass_amu : float
         Target atomic mass in atomic mass units.
     energy_grid : numpy.ndarray
@@ -63,6 +81,8 @@ class NCrystalAnalysisState:
         VDOS arrays passed to the NCMAT composer.
     scatter_inelastic, scatter_coherent_elastic, scatter_incoherent_elastic : object or None
         Prepared scattering handles when component loading is requested.
+    effective_temperature : float or None
+        Native VDOS effective temperature for an optimized thermodynamic state.
     """
 
     # Temporary source and loaded analysis target.
@@ -84,6 +104,7 @@ class NCrystalAnalysisState:
     # Spectrum passed to the NCMAT composer.
     backend_energy_grid: Optional[np.ndarray] = None
     backend_pdos: Optional[np.ndarray] = None
+    effective_temperature: Optional[float] = None
 
 
 def prepare_ncrystal_vdos(
@@ -600,6 +621,7 @@ class NcrystalProcessor:
                                else normalize_active_species(active_species))
         self.temp_dir = Path(temp_dir) if temp_dir else Path(tempfile.gettempdir())
         self._base_composer = None
+        self._analysis_cache_active = False
 
         if (base_ncmat_file is None) != (temperature is None):
             raise ValueError(
@@ -623,34 +645,72 @@ class NcrystalProcessor:
         self._base_composer = NC.NCMATComposer.from_cfgstr(reading)
         self._base_composer.refine_crystal_structure(quiet=True)
 
-    def create_analysis_state(
+    def supports_analysis_cache(self, atom_label: Optional[str]) -> bool:
+        """Check whether unchanged secondary VDOS data can be reused safely.
+
+        Use the established NC-02 material eligibility check, and require
+        more than one species. A failed eligibility probe does not replace
+        normal sample validation or change the legacy error path.
+        """
+        if (NC.__version__ != "4.4.6" or self.active_species is not None
+                or self._base_composer is None or not atom_label):
+            return False
+        try:
+            if len(self._base_composer.get_labels()) < 2:
+                return False
+            reading = _ncmat_temperature_config(self.base_ncmat_file, self.temperature)
+            info = NC.createInfo(reading)
+            return (self._direct_analysis_target(reading, info, atom_label) is not None
+                    and len(info.dyninfos) > 1)
+        except Exception:
+            # This is only an optimization probe; actual native failures
+            # still propagate through create_analysis_state.
+            return False
+
+    @contextmanager
+    def analysis_cache_block(self):
+        """Retain native caches inside one isolated block of at most four samples.
+
+        The Analyzer owns block size and process isolation. Processing owns
+        cache invalidation; never retain the block's objects across tasks.
+        """
+        if self._analysis_cache_active:
+            raise RuntimeError("Nested NCrystal analysis cache blocks are unsupported.")
+        NC.clearCaches()
+        self._analysis_cache_active = True
+        try:
+            yield
+        finally:
+            self._analysis_cache_active = False
+            NC.clearCaches()
+
+    def prepare_sample_material(
         self,
         sample_index: int,
         spectrum: Union[PhononSpectra, Dict[str, PhononSpectra]],
         atom_label: Optional[str] = None,
         *,
-        load_scattering_components: bool = False,
-    ) -> NCrystalAnalysisState:
-        """Inject spectra and load a transient NCrystal analysis state.
+        _retain_native_cache: bool = False,
+    ) -> Tuple[str, str, np.ndarray, np.ndarray]:
+        """Prepare a transient NCMAT without loading native analysis objects.
 
         Parameters
         ----------
         sample_index : int
-            Analyzer sample identifier used only for the temporary filename.
+            Sample identifier used only for the temporary filename.
         spectrum : PhononSpectra or dict of str to PhononSpectra
-            Spectrum or element-labelled spectra to inject into the base NCMAT
-            material.
+            Spectrum or element-labelled spectra to inject into the base material.
         atom_label : str, optional
             Target element. Required for monoatomic inputs. For dictionaries,
             defaults to the first supplied label.
-        load_scattering_components : bool, optional
-            Load the three scattering handles required by the Analyzer.
+        _retain_native_cache : bool, optional
+            Internal Analyzer block option; standalone and export calls clear.
 
         Returns
         -------
-        NCrystalAnalysisState
-            Fully loaded in-memory NCrystal objects plus the temporary NCMAT
-            path. The caller must later call :meth:`cleanup_analysis_file`.
+        tuple of str, str, numpy.ndarray, numpy.ndarray
+            Temporary path, target label, and the injected VDOS energy grid
+            and density. The caller owns cleanup via :meth:`cleanup_analysis_file`.
         """
         if self._base_composer is None:
             raise RuntimeError(
@@ -668,25 +728,120 @@ class NcrystalProcessor:
                 spectrum,
                 atom_label,
             )
-            self._write_analysis_material(composer, temp_filename, target_lbl)
+            if _retain_native_cache:
+                self._write_analysis_material(composer, temp_filename, target_lbl,
+                                              retain_native_cache=True)
+            else:
+                self._write_analysis_material(composer, temp_filename, target_lbl)
+            return str(temp_filename), target_lbl, target_energy_grid, target_density
+        except Exception:
+            self.cleanup_analysis_file(str(temp_filename))
+            raise
 
+    def create_analysis_state(
+        self,
+        sample_index: int,
+        spectrum: Union[PhononSpectra, Dict[str, PhononSpectra]],
+        atom_label: Optional[str] = None,
+        *,
+        load_scattering_components: bool = False,
+        analysis_options: Optional[SolidAnalysisOptions] = None,
+    ) -> NCrystalAnalysisState:
+        """Inject spectra and load a transient NCrystal analysis state.
+
+        Parameters
+        ----------
+        sample_index : int
+            Analyzer sample identifier used only for the temporary filename.
+        spectrum : PhononSpectra or dict of str to PhononSpectra
+            Spectrum or element-labelled spectra to inject into the base NCMAT
+            material.
+        atom_label : str, optional
+            Target element. Required for monoatomic inputs. For dictionaries,
+            defaults to the first supplied label.
+        load_scattering_components : bool, optional
+            Load the three scattering handles required by the Analyzer.
+        analysis_options : SolidAnalysisOptions, optional
+            Opt in to the direct native VDOS path for supported materials.
+            None preserves the complete legacy state.
+
+        Returns
+        -------
+        NCrystalAnalysisState
+            Fully loaded in-memory NCrystal objects plus the temporary NCMAT
+            path. The caller must later call :meth:`cleanup_analysis_file`.
+        """
+        retain_cache = (self._analysis_cache_active and analysis_options is not None
+                        and analysis_options.selective and type(spectrum) is PhononSpectra
+                        and self.active_species is None and NC.__version__ == "4.4.6")
+        material_options = {"_retain_native_cache": True} if retain_cache else {}
+        temp_filename, target_lbl, target_energy_grid, target_density = (
+            self.prepare_sample_material(sample_index, spectrum, atom_label, **material_options)
+        )
+        try:
             reading = _ncmat_temperature_config(temp_filename, self.temperature)
-            mat = NC.load(reading)
-            nuc_data = NuclearData(
-                ncmat_cfg=reading,
-                temperatures=(self.temperature,),
-                elastic_mode="mixed",
-                requested_emax=5.0,
-                verbosity=0,
-            )
+            effective_temperature = None
+            target = None
+            # The direct path was audited against this native API and its ENDF
+            # mass convention. Other versions and isolated species keep the
+            # legacy initialization until their equivalence is established.
+            if (analysis_options is not None and self.active_species is None
+                    and NC.__version__ == "4.4.6"):
+                info = NC.createInfo(reading)
+                target = self._direct_analysis_target(reading, info, target_lbl)
+                if retain_cache and (target is None or len(info.dyninfos) < 2):
+                    # Recheck the actual written material, not only the source
+                    # template. If its shape/configuration changed, restore
+                    # clear-per-sample behavior for the remainder of this block.
+                    self._analysis_cache_active = False
+                    del target, info
+                    NC.clearCaches()
+                    info = NC.createInfo(reading)
+                    target = self._direct_analysis_target(reading, info, target_lbl)
 
             neutron_mass_amu = physical_constants["neutron mass in u"][0]
-            mass_amu = nuc_data.elements[target_lbl]._awr * neutron_mass_amu
+            if target is None:
+                mat = NC.load(reading)
+                nuc_data = NuclearData(
+                    ncmat_cfg=reading,
+                    temperatures=(self.temperature,),
+                    elastic_mode="mixed",
+                    requested_emax=5.0,
+                    verbosity=0,
+                )
+                mass_amu = nuc_data.elements[target_lbl]._awr * neutron_mass_amu
+                components = (
+                    self._load_scattering_components(reading)
+                    if load_scattering_components else (None, None, None)
+                )
+            else:
+                from NCrystal.constants import const_neutron_mass_amu
 
-            scatter_inelastic, scatter_coherent_elastic, scatter_incoherent_elastic = (
-                self._load_scattering_components(reading) if load_scattering_components
-                else (None, None, None)
-            )
+                # Preserve the legacy AWR-to-mass expression and rounding.
+                # NCrystal and SciPy use different neutron mass constants.
+                mass_amu = (target.atomData.averageMassAMU() /
+                            const_neutron_mass_amu) * neutron_mass_amu
+                nuc_data = None
+                if not analysis_options.selective or analysis_options.thermodynamics:
+                    effective_temperature = target.analyseVDOS()["teff"]
+                if analysis_options.selective:
+                    mat = NC.LoadedMaterial.fromExistingObjects(
+                        info=info,
+                        scatter=NC.createScatter(reading) if analysis_options.total else None,
+                        absorption=NC.createAbsorption(reading) if analysis_options.absorption else None,
+                    )
+                    components = self._load_scattering_components(
+                        reading, inelastic=analysis_options.inelastic,
+                        elastic=analysis_options.elastic,
+                    )
+                else:
+                    mat = NC.load(reading)
+                    components = (
+                        self._load_scattering_components(reading)
+                        if load_scattering_components else (None, None, None)
+                    )
+
+            scatter_inelastic, scatter_coherent_elastic, scatter_incoherent_elastic = components
 
             target_spectrum = spectrum[target_lbl] if isinstance(spectrum, dict) else spectrum
             return NCrystalAnalysisState(
@@ -702,12 +857,48 @@ class NcrystalProcessor:
                 scatter_inelastic=scatter_inelastic,
                 scatter_coherent_elastic=scatter_coherent_elastic,
                 scatter_incoherent_elastic=scatter_incoherent_elastic,
+                effective_temperature=effective_temperature,
             )
         except Exception:
             self.cleanup_analysis_file(str(temp_filename))
             raise
 
-    def _write_analysis_material(self, composer, temp_filename, target_lbl):
+    @staticmethod
+    def _direct_analysis_target(reading, info, target_lbl):
+        """Return the native VDOS target, or None for legacy-only materials.
+
+        Restrict the direct path to ordinary, single-phase natural-element
+        VDOS materials. Retain the old converter validation for special
+        configurations, isotopes, multiple roles and other dynamics.
+        """
+        from NCrystal.cfgstr import normaliseCfg
+
+        if not info.isSinglePhase():
+            return None
+        # The normalized cfg includes embedded material settings. Unknown
+        # settings (including scattering-component switches) stay on legacy.
+        allowed = {"temp", "lcaxis"}
+        if any(part.split("=", 1)[0].strip() not in allowed
+               for part in normaliseCfg(reading).split(";")[1:] if part):
+            return None
+        atoms = [atom for _, atom in info.composition]
+        if not atoms or any(not atom.isNaturalElement() or atom.scatteringXS() <= 0
+                            for atom in atoms):
+            return None
+        labels = [atom.elementName() for atom in atoms]
+        if len(set(labels)) != len(labels):
+            return None
+        dynamics = info.dyninfos
+        if any(type(di) not in (NC.Info.DI_VDOS, NC.Info.DI_VDOSDebye)
+               for di in dynamics):
+            return None
+        by_label = {di.atomData.elementName(): di for di in dynamics}
+        if len(dynamics) != len(labels) or set(by_label) != set(labels):
+            return None
+        return by_label.get(target_lbl)
+
+    def _write_analysis_material(self, composer, temp_filename, target_lbl, *,
+                                 retain_native_cache=False):
         """Write the temporary material and apply optional species isolation.
 
         Parameters
@@ -718,6 +909,8 @@ class NcrystalProcessor:
             Destination for the isolated material.
         target_lbl : str
             Target NCMAT species label.
+        retain_native_cache : bool, optional
+            Skip the per-file clear only inside an isolated Analyzer block.
         """
         if self.active_species is not None and target_lbl not in self.active_species:
             raise ValueError(
@@ -731,28 +924,37 @@ class NcrystalProcessor:
             ncmat_text = temp_filename.read_text(encoding="utf-8")
             isolated = isolate_ncmat_dyninfo(ncmat_text, self.active_species)
             temp_filename.write_text(isolated, encoding="utf-8")
-        NC.clearCaches()
+        if not retain_native_cache:
+            NC.clearCaches()
 
     @staticmethod
-    def _load_scattering_components(reading):
+    def _load_scattering_components(reading, *, inelastic=True, elastic=True):
         """Load the three independent native scattering handles.
 
         Parameters
         ----------
         reading : str
             NCrystal material configuration including temperature.
+        inelastic, elastic : bool, optional
+            Whether to load the inelastic and both elastic handles.
 
         Returns
         -------
         tuple
             Inelastic, coherent elastic, and incoherent elastic handles.
+            Unrequested handles are None.
         """
         from NCrystal.misc import MaterialSource
 
+        if not (inelastic or elastic):
+            return (None, None, None)
         source = MaterialSource(reading)
         return tuple(
             source.load(f"comp={component}", doInfo=False, doAbsorption=False).scatter
-            for component in ("inelas", "coh_elas", "incoh_elas")
+            if requested else None
+            for component, requested in (
+                ("inelas", inelastic), ("coh_elas", elastic), ("incoh_elas", elastic)
+            )
         )
 
     @staticmethod
@@ -847,6 +1049,8 @@ class NcrystalProcessor:
         material_name: str,
         output_endf_path: str,
         elastic_mode: str = "mixed",
+        *,
+        expected_atom_label: Optional[str] = None,
     ) -> None:
         """Generate a persistent ENDF MF7 tape with ``ncmat2endf``.
 
@@ -865,6 +1069,9 @@ class NcrystalProcessor:
             Permanent output ENDF path.
         elastic_mode : str, default="mixed"
             NCrystal elastic-mode setting.
+        expected_atom_label : str, optional
+            Require this element in the converter output summary before copying
+            the tape. Does not change the existing output-file selection.
         """
         ncmat_path = Path(ncmat_filepath)
         # Keep the legacy solid/mock API intact: test doubles may supply a
@@ -882,7 +1089,7 @@ class NcrystalProcessor:
             try:
                 # Delegate thermal-scattering ENDF production to the supported NCrystal
                 # conversion interface.
-                ncmat2endf.ncmat2endf(
+                summary = ncmat2endf.ncmat2endf(
                     ncmat_cfg=ncmat_cfg,
                     material_name=material_name,
                     elastic_mode=elastic_mode,
@@ -890,6 +1097,14 @@ class NcrystalProcessor:
                     outdir=tmp_dir,
                     verbosity=0,
                 )
+
+                if expected_atom_label is not None:
+                    # Preserve the element check previously provided by the
+                    # preliminary NuclearData.elements[target_lbl] lookup.
+                    if expected_atom_label not in {
+                        item["component"] for item in summary["files"]
+                    }:
+                        raise KeyError(expected_atom_label)
 
                 generated_file = Path(tmp_dir) / f"{material_name}.endf"
                 if not generated_file.exists():
@@ -951,6 +1166,16 @@ class NcrystalProcessor:
         return NCrystalNativeState(cfgstr=cfg, scatter=scatter)
 
     @staticmethod
+    def _supports_native_batch(scatter) -> bool:
+        """Use the audited array API only for a genuine NCrystal handle.
+
+        Scalar-only adapters and unverified native versions retain their
+        existing execution path. Never retry a failed native batch call.
+        """
+        return (getattr(NC, "__version__", None) == "4.4.6"
+                and type(scatter) is getattr(NC, "Scatter", None))
+
+    @staticmethod
     def native_cross_sections(state: "NCrystalNativeState", incident_energies_ev) -> np.ndarray:
         """Return native NCrystal scattering cross sections (barn per atom).
 
@@ -976,8 +1201,15 @@ class NcrystalProcessor:
                     if getattr(scatter, name, None) is not None), None)
         if api is None:
             raise RuntimeError("NCrystal scatter object has no usable cross-section API.")
-        values = np.asarray([float(api(float(e))) for e in energies])
-        if not np.isfinite(values).all() or np.any(values < 0):
+        if NcrystalProcessor._supports_native_batch(scatter):
+            # The native bridge reads a double pointer, not NumPy strides.
+            # Keep arbitrary input order, including repeated energies.
+            native_grid = np.require(energies, dtype=np.float64, requirements=("C", "A"))
+            values = np.asarray(api(native_grid), dtype=float)
+        else:
+            values = np.asarray([float(api(float(e))) for e in energies])
+        if (values.shape != energies.shape or not np.isfinite(values).all()
+                or np.any(values < 0)):
             raise RuntimeError("NCrystal returned invalid cross sections.")
         return values
 
@@ -1006,18 +1238,29 @@ class NcrystalProcessor:
         sampler = getattr(state.scatter, "sampleScatterIsotropic", None)
         if sampler is None:
             raise RuntimeError("NCrystal scatter object lacks isotropic sampling.")
-        eout, cosine = np.empty(n_events), np.empty(n_events)
-        for index in range(n_events):
-            event = sampler(float(incident_energy_ev))
-            if hasattr(event, "ekin") and hasattr(event, "mu"):
-                eo, mu = event.ekin, event.mu
-            else:
-                try:
-                    eo, mu = event
-                except (TypeError, ValueError) as exc:
-                    raise RuntimeError("Unexpected NCrystal event response.") from exc
-            eout[index], cosine[index] = float(eo), float(mu)
-        if (not np.isfinite(eout).all() or not np.isfinite(cosine).all()
+        if NcrystalProcessor._supports_native_batch(state.scatter):
+            # At one fixed incident energy, native repeat preserves event order
+            # and consumes the existing RNG stream. Never retry after failure.
+            event = sampler(float(incident_energy_ev), repeat=n_events)
+            try:
+                eo, mu = event
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError("Unexpected NCrystal event response.") from exc
+            eout, cosine = np.asarray(eo, dtype=float), np.asarray(mu, dtype=float)
+        else:
+            eout, cosine = np.empty(n_events), np.empty(n_events)
+            for index in range(n_events):
+                event = sampler(float(incident_energy_ev))
+                if hasattr(event, "ekin") and hasattr(event, "mu"):
+                    eo, mu = event.ekin, event.mu
+                else:
+                    try:
+                        eo, mu = event
+                    except (TypeError, ValueError) as exc:
+                        raise RuntimeError("Unexpected NCrystal event response.") from exc
+                eout[index], cosine[index] = float(eo), float(mu)
+        if (eout.shape != (n_events,) or cosine.shape != (n_events,)
+                or not np.isfinite(eout).all() or not np.isfinite(cosine).all()
                 or np.any(eout < 0) or np.any(np.abs(cosine) > 1.0000001)):
             raise RuntimeError("NCrystal returned nonphysical final states.")
         return eout, np.clip(cosine, -1, 1)

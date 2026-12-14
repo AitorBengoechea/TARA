@@ -468,20 +468,21 @@ class NcrystalBatchOrchestrator:
             Worker result tuple with sample ID, output path, and status.
         """
         processor = None
-        state = None
+        filepath = None
         try:
             processor = _solid_template_processor(base_ncmat_file, temperature, batch_id)
-            state = processor.create_analysis_state(
+            filepath, target_lbl, _, _ = processor.prepare_sample_material(
                 sample_index=sample_index,
                 spectrum=spectrum,
                 atom_label=atom_label,
             )
             processor.generate_sab_tape(
-                ncmat_filepath=state.filepath,
+                ncmat_filepath=filepath,
                 temperature=temperature,
                 material_name=f"tara_{sample_id}",
                 output_endf_path=output_path,
                 elastic_mode=elastic_mode,
+                expected_atom_label=target_lbl,
             )
             # A new validator per worker avoids sharing parser state.
             if not EndfValidator().validate_sab_tape(file_path=output_path):
@@ -492,8 +493,8 @@ class NcrystalBatchOrchestrator:
             Path(output_path).unlink(missing_ok=True)
             return sample_id, None, f"{type(exc).__name__}: {exc}"
         finally:
-            if state is not None:
-                processor.cleanup_analysis_file(filepath=state.filepath)
+            if filepath is not None:
+                processor.cleanup_analysis_file(filepath=filepath)
 
     def process_ensemble(
         self,

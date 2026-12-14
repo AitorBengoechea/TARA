@@ -152,6 +152,23 @@ Please use standard placeholder logic (like `pass` or basic dictionary navigatio
 Analyzer keeps the same three-part structure for every backend:
 
 
+## Solid NCrystal Analyzer execution modes
+
+For the built-in NCrystal runner and parser, ensemble execution resolves
+native initialization requirements before dispatch. The default selective
+mode requests only the observables needed by the parser, including its
+default flags. Use `runner_kwargs={"solid_analysis_mode": "legacy", ...}`
+to preserve the full legacy state or `"direct"` to remove ENDF-oriented
+initialization while retaining all native material and component handles.
+
+Direct runner execution without prepared options, custom runners and custom
+parsers retain the legacy state by default. Explicit opt-in is possible
+through `prepare_analysis`. Unsupported native versions and materials use
+the legacy path even when an optimized mode is requested. An optimized
+state has `nuc_data=None`; its optional effective temperature is carried
+separately. The parser still reads MSD from the native Info object and uses
+the original Core and backend VDOS arrays for its existing calculations.
+
 ## NCrystal source-spaced kernel handoff
 
 `NCrystalEngine.energy_grid` and `.pdos` preserve the full Core spectrum for

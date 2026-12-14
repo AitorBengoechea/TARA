@@ -36,9 +36,26 @@ The shared executable resolver checks for an executable file before launch.
 * persistent `ncmat2endf` ENDF generation.
 
 The solid processor supports both temporary Analyzer evaluation and
-persistent MF7 generation. The liquid capture backend has its own resource
-lifecycle.
+persistent MF7 generation. Both paths use `prepare_sample_material` for
+sample-specific NCMAT creation. The solid template exporter delegates native
+calculations directly to `generate_sab_tape`, while `create_analysis_state`
+additionally loads the Analyzer's material and `NuclearData` objects. The
+converter summary validates the requested element before the existing tape
+selection and copy. The liquid capture backend has its own resource lifecycle.
 
+
+## Solid NCrystal Analyzer native initialization
+
+The built-in Analyzer can request `SolidAnalysisOptions` when creating a
+transient state. The direct path uses the native Info/VDOS API for target mass
+and effective temperature instead of preparing ENDF tables. Selective mode
+also requests only the necessary native scattering and absorption handles.
+
+The audited NCrystal 4.4.6 path is restricted to ordinary single-phase,
+natural-element VDOS materials. Other versions, isolated species, unsupported
+dynamics and special native configurations retain the legacy path. The default
+Processing call still creates the full legacy state. No cache policy or
+material-preparation behavior changes.
 
 ## NCrystal Analyzer two-grid contract (VDOS output vs internal analysis)
 
@@ -79,6 +96,28 @@ checked against the original material before returning results.
 The capture route uses the Linux/ELF NCrystal 4.4.6 legacy constructor ABI.
 The [Analyzer guide](../analyzer/BACKEND_INTEGRATION_GUIDE.md) describes the
 normalization and observable scope.
+
+## Native liquid cross sections and final states
+
+`NcrystalProcessor.native_cross_sections` sends an aligned, contiguous
+float64 energy array to the verified NCrystal 4.4.6 Scatter array API.
+`native_final_states` uses `sampleScatterIsotropic(E, repeat=n_events)` at
+one incident energy on the existing Scatter object. Both retain input and
+output order, units and physical validation. Other native versions and
+scalar-only adapters keep the original scalar loops. Native failures are
+not retried, especially after potential RNG consumption. No seed, cache,
+material initialization, output format or liquid physics policy changes.
+
+For eligible single-species VDOS ensembles in multicomponent solids on
+NCrystal 4.4.6, the built-in Analyzer can execute bounded process-local
+blocks of up to four integral evaluations. Processing clears native caches
+at entry and exit (including exceptions) instead of discarding unchanged
+secondary-species data between samples. The actual written material is
+rechecked before reuse. Standalone calls, export, liquids, isolated species,
+legacy/direct modes, differential requests, explicit submission windows,
+thread-based/custom Joblib backends and small worker allocations retain the
+existing per-sample policy. Reference evaluation remains independent.
+No native objects or cache blocks are returned across worker boundaries.
 
 ## Batch MF7 export
 
