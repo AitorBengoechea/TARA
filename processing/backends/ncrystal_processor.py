@@ -39,6 +39,23 @@ from processing.backends.ncmat_isolation import isolate_ncmat_dyninfo, normalize
 MIN_NCRYSTAL_VDOS_ENERGY_EV = 1.0e-5
 
 
+@dataclass(frozen=True)
+class SolidAnalysisOptions:
+    """Native objects required by an opt-in solid Analyzer consumer.
+
+    The direct mode retains all material and component handles for isolating
+    the effect of replacing ENDF-oriented initialization. Selective mode
+    additionally omits unused handles and effective temperature evaluation.
+    """
+
+    selective: bool = True
+    thermodynamics: bool = True
+    total: bool = True
+    inelastic: bool = True
+    elastic: bool = True
+    absorption: bool = False
+
+
 @dataclass
 class NCrystalAnalysisState:
     """Loaded transient NCrystal state for downstream analysis.
@@ -51,8 +68,8 @@ class NCrystalAnalysisState:
         Atom label selected as the primary analysis target.
     mat : Any
         Loaded NCrystal material object.
-    nuc_data : Any
-        Loaded NCrystal ``NuclearData`` object.
+    nuc_data : Any or None
+        Loaded NCrystal ``NuclearData`` object for the legacy path.
     mass_amu : float
         Target atomic mass in atomic mass units.
     energy_grid : numpy.ndarray
@@ -63,6 +80,8 @@ class NCrystalAnalysisState:
         VDOS arrays passed to the NCMAT composer.
     scatter_inelastic, scatter_coherent_elastic, scatter_incoherent_elastic : object or None
         Prepared scattering handles when component loading is requested.
+    effective_temperature : float or None
+        Native VDOS effective temperature for an optimized thermodynamic state.
     """
 
     # Temporary source and loaded analysis target.
@@ -84,6 +103,7 @@ class NCrystalAnalysisState:
     # Spectrum passed to the NCMAT composer.
     backend_energy_grid: Optional[np.ndarray] = None
     backend_pdos: Optional[np.ndarray] = None
+    effective_temperature: Optional[float] = None
 
 
 def prepare_ncrystal_vdos(
@@ -676,6 +696,7 @@ class NcrystalProcessor:
         atom_label: Optional[str] = None,
         *,
         load_scattering_components: bool = False,
+        analysis_options: Optional[SolidAnalysisOptions] = None,
     ) -> NCrystalAnalysisState:
         """Inject spectra and load a transient NCrystal analysis state.
 
@@ -691,6 +712,9 @@ class NcrystalProcessor:
             defaults to the first supplied label.
         load_scattering_components : bool, optional
             Load the three scattering handles required by the Analyzer.
+        analysis_options : SolidAnalysisOptions, optional
+            Opt in to the direct native VDOS path for supported materials.
+            None preserves the complete legacy state.
 
         Returns
         -------
@@ -703,22 +727,59 @@ class NcrystalProcessor:
         )
         try:
             reading = _ncmat_temperature_config(temp_filename, self.temperature)
-            mat = NC.load(reading)
-            nuc_data = NuclearData(
-                ncmat_cfg=reading,
-                temperatures=(self.temperature,),
-                elastic_mode="mixed",
-                requested_emax=5.0,
-                verbosity=0,
-            )
+            effective_temperature = None
+            target = None
+            # The direct path was audited against this native API and its ENDF
+            # mass convention. Other versions and isolated species keep the
+            # legacy initialization until their equivalence is established.
+            if (analysis_options is not None and self.active_species is None
+                    and NC.__version__ == "4.4.6"):
+                info = NC.createInfo(reading)
+                target = self._direct_analysis_target(reading, info, target_lbl)
 
             neutron_mass_amu = physical_constants["neutron mass in u"][0]
-            mass_amu = nuc_data.elements[target_lbl]._awr * neutron_mass_amu
+            if target is None:
+                mat = NC.load(reading)
+                nuc_data = NuclearData(
+                    ncmat_cfg=reading,
+                    temperatures=(self.temperature,),
+                    elastic_mode="mixed",
+                    requested_emax=5.0,
+                    verbosity=0,
+                )
+                mass_amu = nuc_data.elements[target_lbl]._awr * neutron_mass_amu
+                components = (
+                    self._load_scattering_components(reading)
+                    if load_scattering_components else (None, None, None)
+                )
+            else:
+                from NCrystal.constants import const_neutron_mass_amu
 
-            scatter_inelastic, scatter_coherent_elastic, scatter_incoherent_elastic = (
-                self._load_scattering_components(reading) if load_scattering_components
-                else (None, None, None)
-            )
+                # Preserve the legacy AWR-to-mass expression and rounding.
+                # NCrystal and SciPy use different neutron mass constants.
+                mass_amu = (target.atomData.averageMassAMU() /
+                            const_neutron_mass_amu) * neutron_mass_amu
+                nuc_data = None
+                if not analysis_options.selective or analysis_options.thermodynamics:
+                    effective_temperature = target.analyseVDOS()["teff"]
+                if analysis_options.selective:
+                    mat = NC.LoadedMaterial.fromExistingObjects(
+                        info=info,
+                        scatter=NC.createScatter(reading) if analysis_options.total else None,
+                        absorption=NC.createAbsorption(reading) if analysis_options.absorption else None,
+                    )
+                    components = self._load_scattering_components(
+                        reading, inelastic=analysis_options.inelastic,
+                        elastic=analysis_options.elastic,
+                    )
+                else:
+                    mat = NC.load(reading)
+                    components = (
+                        self._load_scattering_components(reading)
+                        if load_scattering_components else (None, None, None)
+                    )
+
+            scatter_inelastic, scatter_coherent_elastic, scatter_incoherent_elastic = components
 
             target_spectrum = spectrum[target_lbl] if isinstance(spectrum, dict) else spectrum
             return NCrystalAnalysisState(
@@ -734,10 +795,45 @@ class NcrystalProcessor:
                 scatter_inelastic=scatter_inelastic,
                 scatter_coherent_elastic=scatter_coherent_elastic,
                 scatter_incoherent_elastic=scatter_incoherent_elastic,
+                effective_temperature=effective_temperature,
             )
         except Exception:
             self.cleanup_analysis_file(str(temp_filename))
             raise
+
+    @staticmethod
+    def _direct_analysis_target(reading, info, target_lbl):
+        """Return the native VDOS target, or None for legacy-only materials.
+
+        Restrict the direct path to ordinary, single-phase natural-element
+        VDOS materials. Retain the old converter validation for special
+        configurations, isotopes, multiple roles and other dynamics.
+        """
+        from NCrystal.cfgstr import normaliseCfg
+
+        if not info.isSinglePhase():
+            return None
+        # The normalized cfg includes embedded material settings. Unknown
+        # settings (including scattering-component switches) stay on legacy.
+        allowed = {"temp", "lcaxis"}
+        if any(part.split("=", 1)[0].strip() not in allowed
+               for part in normaliseCfg(reading).split(";")[1:] if part):
+            return None
+        atoms = [atom for _, atom in info.composition]
+        if not atoms or any(not atom.isNaturalElement() or atom.scatteringXS() <= 0
+                            for atom in atoms):
+            return None
+        labels = [atom.elementName() for atom in atoms]
+        if len(set(labels)) != len(labels):
+            return None
+        dynamics = info.dyninfos
+        if any(type(di) not in (NC.Info.DI_VDOS, NC.Info.DI_VDOSDebye)
+               for di in dynamics):
+            return None
+        by_label = {di.atomData.elementName(): di for di in dynamics}
+        if len(dynamics) != len(labels) or set(by_label) != set(labels):
+            return None
+        return by_label.get(target_lbl)
 
     def _write_analysis_material(self, composer, temp_filename, target_lbl):
         """Write the temporary material and apply optional species isolation.
@@ -766,25 +862,33 @@ class NcrystalProcessor:
         NC.clearCaches()
 
     @staticmethod
-    def _load_scattering_components(reading):
+    def _load_scattering_components(reading, *, inelastic=True, elastic=True):
         """Load the three independent native scattering handles.
 
         Parameters
         ----------
         reading : str
             NCrystal material configuration including temperature.
+        inelastic, elastic : bool, optional
+            Whether to load the inelastic and both elastic handles.
 
         Returns
         -------
         tuple
             Inelastic, coherent elastic, and incoherent elastic handles.
+            Unrequested handles are None.
         """
         from NCrystal.misc import MaterialSource
 
+        if not (inelastic or elastic):
+            return (None, None, None)
         source = MaterialSource(reading)
         return tuple(
             source.load(f"comp={component}", doInfo=False, doAbsorption=False).scatter
-            for component in ("inelas", "coh_elas", "incoh_elas")
+            if requested else None
+            for component, requested in (
+                ("inelas", inelastic), ("coh_elas", elastic), ("incoh_elas", elastic)
+            )
         )
 
     @staticmethod

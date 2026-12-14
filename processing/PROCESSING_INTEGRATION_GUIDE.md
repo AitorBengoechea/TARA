@@ -44,6 +44,19 @@ converter summary validates the requested element before the existing tape
 selection and copy. The liquid capture backend has its own resource lifecycle.
 
 
+## Solid NCrystal Analyzer native initialization
+
+The built-in Analyzer can request `SolidAnalysisOptions` when creating a
+transient state. The direct path uses the native Info/VDOS API for target mass
+and effective temperature instead of preparing ENDF tables. Selective mode
+also requests only the necessary native scattering and absorption handles.
+
+The audited NCrystal 4.4.6 path is restricted to ordinary single-phase,
+natural-element VDOS materials. Other versions, isolated species, unsupported
+dynamics and special native configurations retain the legacy path. The default
+Processing call still creates the full legacy state. No cache policy or
+material-preparation behavior changes.
+
 ## NCrystal Analyzer two-grid contract (VDOS output vs internal analysis)
 
 For transient solid-material analysis, `NcrystalProcessor.create_analysis_state`

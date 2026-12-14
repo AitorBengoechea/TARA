@@ -233,7 +233,9 @@ class EnsembleAnalyzer:
         parser_kwargs = parser_kwargs or {}
         # Resolve backend requirements once before dispatching samples to workers.
         if isinstance(self.runner, BaseRunner):
-            runner_kwargs = self.runner.prepare_analysis(runner_kwargs, parser_kwargs)
+            runner_kwargs = self.runner.prepare_analysis_for_parser(
+                runner_kwargs, parser_kwargs, self.parser,
+            )
 
         results = self._compute_stochastic_results(
             n_jobs=n_jobs if parallel else 1,

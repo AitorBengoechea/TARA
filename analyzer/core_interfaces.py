@@ -35,6 +35,14 @@ class BaseRunner(ABC):
         """
         return runner_kwargs
 
+    def prepare_analysis_for_parser(self, runner_kwargs: dict, parser_kwargs: dict,
+                                    parser: Any) -> dict:
+        """Resolve execution requirements with knowledge of the actual consumer.
+
+        The default preserves existing runner hooks and custom parsers.
+        """
+        return self.prepare_analysis(runner_kwargs, parser_kwargs)
+
     @abstractmethod
     def execute(self, sample_index: int, spectrum: PhononSpectra | MaterialScatteringModel,
                 **kwargs) -> Any:
