@@ -236,6 +236,22 @@ Source and Python deck validation are retained, but validation that requires
 the omitted native modules is not performed. NJOY-01 remains independently
 opt-in through `skip_native_thermodynamics`. ACE generation is unchanged.
 
+### Opt-in compiled reference evaluation parsing
+
+Pass `compiled_base_endf=True` when constructing `NjoyRunner` (or
+`NjoyProcessor` for direct transient-analysis use). This uses the shared
+`make_endf_parser()` full-tape parser to read the reference neutron evaluation
+and extract MF1/MT451 MAT. It does not replace full parsing with a header
+scan or cache file contents. The same source files, decks and native outputs
+are used; parsing of generated tapes is unchanged. This option is independent
+of both output-driven execution reductions.
+
+The compiled parser requires control-record validation support; the shared
+factory falls back to Python only when the compiled implementation is
+unavailable at construction. Parse errors propagate without retry.
+Compiled validation may reject records that the legacy Python parser accepts.
+The legacy constructor default remains unchanged.
+
 ## NJOY MF7/MT4 representation contract
 
 `NjoyParser` reads **LASYM** and **LLN** from the produced MF7/MT4 ENDF

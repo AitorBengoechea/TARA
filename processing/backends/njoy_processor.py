@@ -23,6 +23,7 @@ from input_output.leapr.core import LeaprFile
 from input_output.leapr.workflows import serialize_leapr_spectrum, serialize_leapr_material
 from processing.backends.njoy_executable import resolve_njoy_executable
 from processing.deck_builders.leapr_builder import build_analysis_deck, build_leapr_deck_from_module
+from processing.validators.endf_validator import make_endf_parser
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,8 @@ class NjoyProcessor:
         temp_dir: str = None,
         base_endf_file: str = None,
         base_leapr_file: str = None,
+        *,
+        compiled_base_endf: bool = False,
     ):
         """Initialize the NJOY backend and optional transient-analysis template.
 
@@ -100,7 +103,11 @@ class NjoyProcessor:
             Optional reference neutron ENDF tape.
         base_leapr_file : str
             Optional LEAPR material template file.
+        compiled_base_endf : bool, optional
+            Opt in to the shared strict compiled full-tape parser for the
+            reference evaluation, with its construction-time Python fallback.
         """
+        self._compiled_base_endf = compiled_base_endf
         self.njoy_exec = self._resolve_njoy_path(njoy_exec)
         self.temp_dir = Path(temp_dir) if temp_dir else Path("/tmp")
 
@@ -196,17 +203,23 @@ class NjoyProcessor:
 
         self.base_endf_file = str(endf_path)
         self.base_leapr_file = str(leapr_path)
-        self.base_mat = self._read_base_mat(self.base_endf_file)
+        if self._compiled_base_endf:
+            self.base_mat = self._read_base_mat(self.base_endf_file, compiled=True)
+        else:
+            self.base_mat = self._read_base_mat(self.base_endf_file)
         self._leapr_template = LeaprFile.from_file(self.base_leapr_file)
 
     @staticmethod
-    def _read_base_mat(base_endf_file: str) -> int:
+    def _read_base_mat(base_endf_file: str, *, compiled: bool = False) -> int:
         """Read MAT from the standard ENDF MF=1/MT=451 header.
 
         Parameters
         ----------
         base_endf_file : str
             Path to the base neutron evaluation.
+        compiled : bool, optional
+            Use the shared strict full parser rather than the legacy Python
+            parser. Parsing errors are not retried with another parser.
 
         Returns
         -------
@@ -218,7 +231,8 @@ class NjoyProcessor:
         ValueError
             If the header has no valid MAT identifier.
         """
-        tape_data = EndfParserPy().parsefile(base_endf_file)
+        parser = make_endf_parser() if compiled else EndfParserPy()
+        tape_data = parser.parsefile(base_endf_file)
         try:
             return int(tape_data[1][451]["MAT"])
         except (KeyError, TypeError, ValueError) as exc:

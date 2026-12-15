@@ -22,6 +22,8 @@ class NjoyRunner(BaseRunner):
         temperature: float,
         mass_amu: float,
         temp_dir: str = None,
+        *,
+        compiled_base_endf: bool = False,
     ):
         """Initialize the thin NJOY Analyzer adapter.
 
@@ -39,6 +41,9 @@ class NjoyRunner(BaseRunner):
             Target atomic mass in atomic mass units.
         temp_dir : str, optional
             Directory for temporary execution resources.
+        compiled_base_endf : bool, optional
+            Use the shared strict full-tape parser for the reference neutron
+            evaluation during construction. Output tape parsing is unchanged.
         """
         self.temperature = float(temperature)
         self.mass_amu = float(mass_amu)
@@ -47,6 +52,7 @@ class NjoyRunner(BaseRunner):
             temp_dir=temp_dir,
             base_endf_file=base_endf_file,
             base_leapr_file=base_leapr_file,
+            **({"compiled_base_endf": True} if compiled_base_endf else {}),
         )
 
         self.base_endf_file = self.processor.base_endf_file
