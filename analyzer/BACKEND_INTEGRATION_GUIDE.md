@@ -252,6 +252,21 @@ unavailable at construction. Parse errors propagate without retry.
 Compiled validation may reject records that the legacy Python parser accepts.
 The legacy constructor default remains unchanged.
 
+### Opt-in compiled MF7 output parsing
+
+Construct `NjoyRunner` with `compiled_mf7_output=True` and request
+`selective_endf=True` through Analyzer runner options. When the selected
+sections are MF7/MT2 and MF7/MT4, the shared strict compiled parser decodes
+all of tape24, then the existing MF7 filter retains only those sections.
+Full decoding is intentional: strict selective decoding is incompatible
+with some generated ENDF records in endf-parserpy 0.14.3.
+
+The legacy default, nonselective requests, MT2-only requests and tape26
+MF3 decoding continue to use Python. If the compiled factory falls back at
+construction, the legacy selective path is retained; strict parse errors
+are never retried. The policy is independent of `compiled_base_endf` and
+both native execution reductions. No native decks or physics change.
+
 ## NJOY MF7/MT4 representation contract
 
 `NjoyParser` reads **LASYM** and **LLN** from the produced MF7/MT4 ENDF

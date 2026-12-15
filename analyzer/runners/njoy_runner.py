@@ -9,6 +9,7 @@ from analyzer.core_interfaces import BaseRunner
 from core.data.input_pdos import PhononSpectra
 from core.data.material_scattering import MaterialScatteringModel
 from processing.backends.njoy_processor import NjoyProcessor
+from processing.validators.endf_validator import make_endf_parser
 
 
 class NjoyRunner(BaseRunner):
@@ -24,6 +25,7 @@ class NjoyRunner(BaseRunner):
         temp_dir: str = None,
         *,
         compiled_base_endf: bool = False,
+        compiled_mf7_output: bool = False,
     ):
         """Initialize the thin NJOY Analyzer adapter.
 
@@ -43,7 +45,11 @@ class NjoyRunner(BaseRunner):
             Directory for temporary execution resources.
         compiled_base_endf : bool, optional
             Use the shared strict full-tape parser for the reference neutron
-            evaluation during construction. Output tape parsing is unchanged.
+            evaluation during construction. Output tape parsing is independent.
+        compiled_mf7_output : bool, optional
+            Use strict full compiled decoding of tape24 for requests selecting
+            both MF7/MT2 and MT4, then retain only the requested sections.
+            Defaults to the legacy parser; MT2-only and MF3 remain Python.
         """
         self.temperature = float(temperature)
         self.mass_amu = float(mass_amu)
@@ -60,6 +66,12 @@ class NjoyRunner(BaseRunner):
         self.njoy_exec = self.processor.njoy_exec
         self.temp_dir = str(self.processor.temp_dir)
         self.endf_parser = EndfParserPy()
+        self._mf7_parser = None
+        if compiled_mf7_output:
+            parser = make_endf_parser()
+            # Keep the existing selective Python path if the factory falls back.
+            if not isinstance(parser, EndfParserPy):
+                self._mf7_parser = parser
 
     def prepare_analysis(self, runner_kwargs: dict, parser_kwargs: dict) -> dict:
         """Choose the ENDF sections required by the standard NJOY parser.
@@ -204,12 +216,7 @@ class NjoyRunner(BaseRunner):
             # Read both tapes while the Processing context still owns the temporary
             # files.
             sections = kwargs.get("_leapr_sections")
-            selection = {} if sections is None else {"include": sections}
-            leapr_tree = self.endf_parser.parsefile(str(execution.tape_path("tape24")), **selection)
-            if sections is not None:
-                # The parser can return unselected sections as lists of raw ENDF lines.
-                thermal = leapr_tree.get(7, {})
-                leapr_tree = {7: {mt: thermal[mt] for _, mt in sections if mt in thermal}}
+            leapr_tree = self._parse_leapr_tape(str(execution.tape_path("tape24")), sections)
 
             thermr_tree = None
             # An absent THERMR tape leaves the LEAPR scattering law available for
@@ -235,6 +242,21 @@ class NjoyRunner(BaseRunner):
             njoy_output_text=stdout_text,
             leapr_only=leapr_only,
         )
+
+    def _parse_leapr_tape(self, filename, sections):
+        """Decode tape24 and retain the existing selective MF7 contract."""
+        compiled = getattr(self, "_mf7_parser", None)
+        if compiled is not None and sections == ((7, 2), (7, 4)):
+            # Full strict decoding avoids the compiled selective control-record
+            # incompatibility. Never retry a failed strict parse with Python.
+            tree = compiled.parsefile(filename)
+        else:
+            selection = {} if sections is None else {"include": sections}
+            tree = self.endf_parser.parsefile(filename, **selection)
+        if sections is None:
+            return tree
+        thermal = tree.get(7, {})
+        return {7: {mt: thermal[mt] for _, mt in sections if mt in thermal}}
 
     def cleanup(self, runner_output: NjoyEngine) -> None:
         """Release Analyzer-owned resources; Processing already cleaned its sandbox.
