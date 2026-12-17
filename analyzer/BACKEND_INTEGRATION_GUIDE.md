@@ -375,3 +375,16 @@ retains MF7/MT2 elastic metadata and leaves MF7/MT4 undecoded. Kernel and
 distribution requests also decode MF7/MT4. Custom parsers should continue
 using the full tape unless they share these section requirements. Processing
 still validates the complete ENDF tape before publishing an MF7 result.
+
+### NJOY batch neutron preprocessing
+
+For the built-in NJOY runner and parser, set
+`runner_kwargs={"reuse_neutron_preprocessing": True, ...}` when calling
+`EnsembleAnalyzer.compute` to share invariant neutron preprocessing over
+stochastic and reference evaluations. Both vibrational and material ensembles
+are supported, with isolated per-sample native sandboxes and unchanged
+sample ordering. Processing owns the cache context and checks input and deck
+identity. Preparation-only, LEAPR-only, single-evaluation, custom-adapter and
+default calls keep the existing behavior. The native transcript of an
+individual cached evaluation covers its sample-specific tail rather than
+repeating the shared preprocessing listing.

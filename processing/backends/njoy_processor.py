@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 from typing import Iterator, Mapping, Optional
 import uuid
 
@@ -22,7 +23,11 @@ from core.data.material_scattering import MaterialScatteringModel
 from input_output.leapr.core import LeaprFile
 from input_output.leapr.workflows import serialize_leapr_spectrum, serialize_leapr_material
 from processing.backends.njoy_executable import resolve_njoy_executable
-from processing.deck_builders.leapr_builder import build_analysis_deck, build_leapr_deck_from_module
+from processing.deck_builders.leapr_builder import (
+    build_analysis_deck, build_analysis_neutron_prefix, build_leapr_deck_from_module,
+)
+from processing.deck_builders.ace_builder import build_ace_neutron_prefix
+from processing.deck_builders.njoy_modules import build_moder_module, build_stop_card
 from processing.validators.endf_validator import make_endf_parser
 
 
@@ -70,6 +75,39 @@ class NjoyExecution:
             True if the tape exists as a file.
         """
         return self.tape_path(tape_name).is_file()
+
+
+def _file_revision(filename):
+    """Identify a batch input or retained tape, including same-path replacement."""
+    path = Path(filename).resolve(strict=True)
+    stat = path.stat()
+    return (str(path), stat.st_dev, stat.st_ino, stat.st_size,
+            stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+@dataclass(frozen=True)
+class _NeutronPreprocessing:
+    """Pickle-safe Processing-owned snapshot of one invariant neutron prefix."""
+
+    prefix: str
+    source_revision: tuple
+    executable_revision: tuple
+    tapes: tuple[tuple[str, tuple], ...]
+
+    def inputs(self, source, executable, prefix, names):
+        """Check the batch identity before staging private copies in a worker."""
+        if (self.prefix != prefix
+                or self.source_revision != _file_revision(source)
+                or self.executable_revision != _file_revision(executable)
+                or tuple(name for name, _ in self.tapes) != names):
+            raise RuntimeError("NJOY neutron preprocessing does not match the batch inputs.")
+        staged = {}
+        for name, revision in self.tapes:
+            path = revision[0]
+            if revision != _file_revision(path):
+                raise RuntimeError(f"NJOY retained preprocessing tape changed: {name}")
+            staged[name] = path
+        return staged
 
 
 class NjoyProcessor:
@@ -362,6 +400,49 @@ class NjoyProcessor:
         return stdout_text
 
     @contextmanager
+    def _prepare_neutron_preprocessing(self, base_endf_path, prefix, names):
+        """Run one neutron-only deck and retain only the necessary native tapes.
+
+        No binary tape is decoded or rewritten. Each worker copies its inputs
+        into the ordinary isolated execution sandbox. The parent owns the cache
+        until dispatch and result extraction have completed, including failures.
+        """
+        source_revision = _file_revision(base_endf_path)
+        executable_revision = _file_revision(self.njoy_exec)
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="njoy_neutron_", dir=self.temp_dir) as directory:
+            with self.execute(prefix + build_stop_card(),
+                              input_tapes={"tape20": source_revision[0]}) as execution:
+                tapes = []
+                for name in names:
+                    tape = execution.tape_path(name)
+                    if not tape.is_file() or tape.stat().st_size == 0:
+                        raise FileNotFoundError(f"NJOY preprocessing did not produce {name}.")
+                    target = Path(directory) / name
+                    shutil.copyfile(tape, target)
+                    tapes.append((name, _file_revision(target)))
+            prepared = _NeutronPreprocessing(prefix, source_revision, executable_revision,
+                                             tuple(tapes))
+            prepared.inputs(base_endf_path, self.njoy_exec, prefix, names)
+            yield prepared
+
+    def prepare_analysis_preprocessing(self, temperature):
+        """Return a batch context retaining Analyzer neutron PENDF tape23."""
+        self._require_analysis_template()
+        return self._prepare_neutron_preprocessing(
+            self.base_endf_file,
+            build_analysis_neutron_prefix(self.base_mat, float(temperature)),
+            ("tape23",),
+        )
+
+    def prepare_ace_preprocessing(self, base_endf_path, base_za, base_mat, temperature):
+        """Return a batch context retaining ACE neutron ENDF and PENDF tapes."""
+        return self._prepare_neutron_preprocessing(
+            base_endf_path, build_ace_neutron_prefix(base_za, base_mat, temperature),
+            ("tape25", "tape22"),
+        )
+
+    @contextmanager
     def execute_analysis(
         self,
         spectrum: PhononSpectra,
@@ -375,6 +456,7 @@ class NjoyProcessor:
         reference_temperature_k: float | None = None,
         _prepare_only: bool = False,
         _leapr_only: bool = False,
+        _preprocessing: _NeutronPreprocessing | None = None,
     ) -> Iterator[NjoyExecution | None]:
         """Prepare and execute one Analyzer spectrum through NJOY transiently.
 
@@ -401,6 +483,8 @@ class NjoyProcessor:
             without executing NJOY or producing tapes.
         _leapr_only : bool, optional
             Internal Analyzer mode: execute only the serialized LEAPR module.
+        _preprocessing : _NeutronPreprocessing or None, optional
+            Internal batch-owned neutron preprocessing snapshot.
 
         Yields
         ------
@@ -425,6 +509,7 @@ class NjoyProcessor:
             leapr_module_text, temperature, thermr_emax, thermr_tol, thermr_nbin,
             **({"_prepare_only": True} if _prepare_only else {}),
             **({"_leapr_only": True} if _leapr_only else {}),
+            **({"_preprocessing": _preprocessing} if _preprocessing is not None else {}),
         ) as execution:
             yield execution
 
@@ -435,6 +520,7 @@ class NjoyProcessor:
         thermr_nbin: int = 16, export_full_spectra: bool = False,
         _prepare_only: bool = False,
         _leapr_only: bool = False,
+        _preprocessing: _NeutronPreprocessing | None = None,
     ) -> Iterator[NjoyExecution | None]:
         """Execute LEAPR and THERMR with a complete sampled liquid material.
 
@@ -456,6 +542,8 @@ class NjoyProcessor:
             Internal Analyzer mode: validate material and deck without NJOY.
         _leapr_only : bool, optional
             Internal Analyzer mode: execute only the serialized LEAPR module.
+        _preprocessing : _NeutronPreprocessing or None, optional
+            Internal batch-owned neutron preprocessing snapshot.
 
         Yields
         ------
@@ -472,6 +560,7 @@ class NjoyProcessor:
             module, temperature, thermr_emax, thermr_tol, thermr_nbin,
             **({"_prepare_only": True} if _prepare_only else {}),
             **({"_leapr_only": True} if _leapr_only else {}),
+            **({"_preprocessing": _preprocessing} if _preprocessing is not None else {}),
         ) as execution:
             yield execution
 
@@ -496,7 +585,7 @@ class NjoyProcessor:
     @contextmanager
     def _execute_analysis_deck(
         self, leapr_module_text, temperature, thermr_emax, thermr_tol, thermr_nbin,
-        *, _prepare_only=False, _leapr_only=False,
+        *, _prepare_only=False, _leapr_only=False, _preprocessing=None,
     ):
         """Assemble and execute the common LEAPR and THERMR sequence.
 
@@ -551,10 +640,16 @@ class NjoyProcessor:
                 yield execution
             return
 
-        with self.execute(
-            deck,
-            input_tapes={"tape20": self.base_endf_file},
-        ) as execution:
+        inputs = {"tape20": self.base_endf_file}
+        if _preprocessing is not None:
+            prefix = build_analysis_neutron_prefix(self.base_mat, float(temperature))
+            if not deck.startswith(prefix):
+                raise RuntimeError("Unexpected NJOY Analyzer preprocessing deck.")
+            inputs = _preprocessing.inputs(
+                self.base_endf_file, self.njoy_exec, prefix, ("tape23",),
+            )
+            deck = deck[len(prefix):]
+        with self.execute(deck, input_tapes=inputs) as execution:
             yield execution
 
     def execute_leapr(self, leapr_deck: str, output_endf_path: str) -> None:
@@ -581,6 +676,7 @@ class NjoyProcessor:
         base_endf_path: str,
         tsl_endf_path: str,
         save_xsdir: bool = True,
+        _preprocessing: _NeutronPreprocessing | None = None,
     ) -> None:
         """Persist ACER's ACE tape40 and optionally its XSDIR tape41.
 
@@ -597,6 +693,8 @@ class NjoyProcessor:
         save_xsdir : bool, optional
             Save ``tape41`` to ``<ace_dir>/xsdir/<sample>.xsdir``.
             Defaults to ``True``.
+        _preprocessing : _NeutronPreprocessing or None, optional
+            Internal batch-owned neutron preprocessing snapshot.
 
         Raises
         ------
@@ -611,10 +709,19 @@ class NjoyProcessor:
         # A disabled XSDIR option must not leave an old file masquerading as new.
         xsdir_target.unlink(missing_ok=True)
         try:
-            with self.execute(
-                ace_deck,
-                input_tapes={"tape20": base_endf_path, "tape70": tsl_endf_path},
-            ) as execution:
+            inputs = {"tape20": base_endf_path, "tape70": tsl_endf_path}
+            if _preprocessing is not None:
+                # The sample-specific thermal MODER remains first in the tail.
+                thermal = build_moder_module(70, -75)
+                prefix = _preprocessing.prefix
+                if not ace_deck.startswith(thermal + prefix):
+                    raise RuntimeError("Unexpected NJOY ACE preprocessing deck.")
+                inputs = _preprocessing.inputs(
+                    base_endf_path, self.njoy_exec, prefix, ("tape25", "tape22"),
+                )
+                inputs["tape70"] = tsl_endf_path
+                ace_deck = thermal + ace_deck[len(thermal + prefix):]
+            with self.execute(ace_deck, input_tapes=inputs) as execution:
                 ace_tape, index_tape = self._validate_acer_tapes(execution, save_xsdir)
                 ace_target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ace_tape, ace_target)

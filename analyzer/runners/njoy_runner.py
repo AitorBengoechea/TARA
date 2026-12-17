@@ -1,5 +1,6 @@
 """Analyzer adapter for the shared NJOY Processing backend."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from endf_parserpy import EndfParserPy
@@ -106,6 +107,7 @@ class NjoyRunner(BaseRunner):
         # Never retain a previously prepared policy for another parser/request.
         options.pop("_njoy_prepare_only", None)
         options.pop("_njoy_leapr_only", None)
+        options.pop("_preprocessing", None)
         if options.get("skip_native_thermodynamics") is True:
             from analyzer.parsers.njoy_parser import NjoyParser
 
@@ -142,6 +144,23 @@ class NjoyRunner(BaseRunner):
             ):
                 options["_njoy_leapr_only"] = True
         return options
+
+    @contextmanager
+    def analysis_batch(self, runner_kwargs, parser, sample_count):
+        """Opt in to Processing-owned neutron tapes for a full native batch."""
+        from analyzer.parsers.njoy_parser import NjoyParser
+
+        if (runner_kwargs.get("reuse_neutron_preprocessing") is True
+                and sample_count > 1
+                and type(self) is NjoyRunner
+                and type(parser) is NjoyParser
+                and type(self.processor) is NjoyProcessor
+                and not runner_kwargs.get("_njoy_prepare_only")
+                and not runner_kwargs.get("_njoy_leapr_only")):
+            with self.processor.prepare_analysis_preprocessing(self.temperature) as prepared:
+                yield {**runner_kwargs, "_preprocessing": prepared}
+        else:
+            yield runner_kwargs
 
     def execute(
         self,
@@ -200,6 +219,8 @@ class NjoyRunner(BaseRunner):
             **leapr_options,
             **({"_prepare_only": True} if prepare_only else {}),
             **({"_leapr_only": True} if leapr_only else {}),
+            **({"_preprocessing": kwargs["_preprocessing"]}
+               if "_preprocessing" in kwargs else {}),
         ) as execution:
             if prepare_only:
                 if execution is not None:

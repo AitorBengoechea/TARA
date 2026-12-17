@@ -186,3 +186,24 @@ Results remain in input order.
 NJOY LEAPR workers reuse one parsed template while its file identity and
 timestamps match. The existing serializers create isolated sample-specific
 writer copies. Parsed template reuse applies to LEAPR deck preparation.
+
+### Opt-in NJOY neutron preprocessing reuse
+
+For a multi-sample ACE batch, pass `reuse_neutron_preprocessing=True` to
+`UniversalAcePipeline.run` or `run_from_directory` (or directly to
+`NjoyBatchOrchestrator.process_ace_ensemble`). The parent executes neutron
+MODER, RECONR and BROADR once and retains the native binary ENDF and PENDF.
+Each worker stages private copies along with its own thermal input and executes
+thermal MODER, THERMR and ACER. The saved `njoy_ace.inp` remains the complete,
+standalone deck, not the dependent tail. The default and one-sample batch
+retain the original path.
+
+Analyzer uses the same Processing lifetime mechanism for its binary PENDF.
+No persistent cache or binary rewriting is involved. The batch owns the
+temporary files until all workers and the reference finish; a new batch
+always rebuilds them. The base path, file identity, executable identity and
+exact neutron prefix are checked before reuse. Inputs and executable must
+remain unchanged for the duration of a batch. A shared preprocessing failure
+raises before dispatch; per-sample ACE failures retain the existing handling.
+Use the opt-in only after validating the exact NJOY runtime and inputs;
+the native binary comparison evidence applies to NJOY 2016.79.
