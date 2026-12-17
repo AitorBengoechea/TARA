@@ -41,6 +41,7 @@ class UniversalAcePipeline:
         *,
         save_xsdir: bool = True,
         save_njoy_input: bool = False,
+        reuse_neutron_preprocessing: bool = False,
     ) -> Dict[str, str]:
         """
         Executes the ACE generation pipeline across an ensemble of ENDF tapes.
@@ -58,8 +59,13 @@ class UniversalAcePipeline:
             Defaults to ``True``.
         save_njoy_input : bool, optional
             Save the shared NJOY deck as ``output_dir/njoy_ace.inp``.
+        reuse_neutron_preprocessing : bool, optional
+            Reuse invariant neutron tapes across this batch.
             Stage the base ENDF as ``tape20`` and each MF7 ENDF as ``tape70``
             to reuse it in a separate NJOY working directory.
+
+        reuse_neutron_preprocessing : bool, optional
+            Reuse invariant native neutron tapes for a multi-sample batch.
 
         Returns
         -------
@@ -85,6 +91,7 @@ class UniversalAcePipeline:
             config=config_dict,
             save_xsdir=save_xsdir,
             **({"save_njoy_input": True} if save_njoy_input else {}),
+            **({"reuse_neutron_preprocessing": True} if reuse_neutron_preprocessing else {}),
         )
 
         success_rate = (len(successful_aces) / len(sab_tapes)) * 100
@@ -105,6 +112,7 @@ class UniversalAcePipeline:
         output_dir: str | None = None,
         save_xsdir: bool = True,
         save_njoy_input: bool = False,
+        reuse_neutron_preprocessing: bool = False,
     ) -> Dict[str, str]:
         """Generate ACE libraries from compatible TSL ENDF files.
 
@@ -158,6 +166,7 @@ class UniversalAcePipeline:
             config=config,
             save_xsdir=save_xsdir,
             **({"save_njoy_input": True} if save_njoy_input else {}),
+            **({"reuse_neutron_preprocessing": True} if reuse_neutron_preprocessing else {}),
         )
 
         self._validate_complete_batch(sab_tapes, results)

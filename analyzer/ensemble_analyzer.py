@@ -2,6 +2,7 @@
 Backend-agnostic ensemble orchestrator and statistical aggregator.
 """
 
+from contextlib import nullcontext
 from dataclasses import fields, replace
 from itertools import batched
 import logging
@@ -248,18 +249,28 @@ class EnsembleAnalyzer:
                 runner_kwargs, parser_kwargs, self.parser,
             )
 
-        results = self._compute_stochastic_results(
-            n_jobs=n_jobs if parallel else 1,
-            max_in_flight=max_in_flight,
-            retain_raw=retain_raw,
-            runner_kwargs=runner_kwargs,
-            parser_kwargs=parser_kwargs,
+        # The parent owns shared resources across dispatch and reference
+        # evaluation; no worker can outlive the batch context.
+        count = len(self.sample_indices) + int(
+            compute_reference and self.ensemble.reference is not None
         )
+        batch = (
+            self.runner.analysis_batch(runner_kwargs, self.parser, count)
+            if isinstance(self.runner, BaseRunner) else nullcontext(runner_kwargs)
+        )
+        with batch as runner_kwargs:
+            results = self._compute_stochastic_results(
+                n_jobs=n_jobs if parallel else 1,
+                max_in_flight=max_in_flight,
+                retain_raw=retain_raw,
+                runner_kwargs=runner_kwargs,
+                parser_kwargs=parser_kwargs,
+            )
 
-        reference = (
-            self._compute_reference_result(runner_kwargs, parser_kwargs)
-            if compute_reference else None
-        )
+            reference = (
+                self._compute_reference_result(runner_kwargs, parser_kwargs)
+                if compute_reference else None
+            )
         self.reference_result = reference
         self.raw_results = results
         self._clear_aggregates()

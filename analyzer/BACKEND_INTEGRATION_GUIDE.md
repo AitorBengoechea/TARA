@@ -182,6 +182,91 @@ these optional backend arrays remain supported when their own grids are
 already valid for NCrystal.
 
 
+### Opt-in NJOY spectrum-only thermodynamics
+
+For the standard `NjoyRunner` and `NjoyParser` pair, explicitly request:
+
+```python
+analyzer.compute(
+    runner_kwargs={"skip_native_thermodynamics": True},
+    parser_kwargs={
+        "calc_thermodynamics": True,
+        "calc_xs_total": False,
+        "calc_xs_inelastic": False,
+        "calc_xs_elastic": False,
+    },
+)
+```
+
+All scattering-law and derived-observable flags must remain disabled.
+The runner retains the normal source initialization, LEAPR serialization,
+temperature/material checks and deck construction, but skips NJOY execution
+and ENDF output parsing. Thermodynamics still use the same sampled spectrum,
+temperature, mass and scalar kernels. Each result records
+`njoy_native_executed=False` and `thermodynamics_source="sampled_vdos"`.
+This is not a native NJOY validation: failures detectable only by running
+NJOY are not checked. Native output trees and stdout are absent. The default,
+unprepared `runner.execute` calls, custom runner/parser types, and requests
+for scattering data retain the original native execution path.
+
+### Opt-in NJOY LEAPR-only scattering-law analysis
+
+For the built-in NJOY runner/parser pair, use:
+
+```python
+analyzer.compute(
+    runner_kwargs={"leapr_only_analysis": True, "selective_endf": True},
+    parser_kwargs={
+        "calc_sab": True,
+        "calc_xs_total": False,
+        "calc_xs_inelastic": False,
+        "calc_xs_elastic": False,
+    },
+)
+```
+
+The same sample-specific LEAPR module writes tape24, but neutron preprocessing
+and THERMR are not executed. The existing MF7 decoder, derived kinematics and
+optional spectrum thermodynamics are unchanged. The three native cross-section
+flags must explicitly be false; at least one supported MF7 observable must be
+requested. Defaults, custom adapters and unknown enabled calculation flags
+retain the complete native path. Results record `njoy_native_executed=True`
+and `njoy_thermr_executed=False`; no THERMR tape or MF3 cross sections exist.
+Source and Python deck validation are retained, but validation that requires
+the omitted native modules is not performed. NJOY-01 remains independently
+opt-in through `skip_native_thermodynamics`. ACE generation is unchanged.
+
+### Opt-in compiled reference evaluation parsing
+
+Pass `compiled_base_endf=True` when constructing `NjoyRunner` (or
+`NjoyProcessor` for direct transient-analysis use). This uses the shared
+`make_endf_parser()` full-tape parser to read the reference neutron evaluation
+and extract MF1/MT451 MAT. It does not replace full parsing with a header
+scan or cache file contents. The same source files, decks and native outputs
+are used; parsing of generated tapes is unchanged. This option is independent
+of both output-driven execution reductions.
+
+The compiled parser requires control-record validation support; the shared
+factory falls back to Python only when the compiled implementation is
+unavailable at construction. Parse errors propagate without retry.
+Compiled validation may reject records that the legacy Python parser accepts.
+The legacy constructor default remains unchanged.
+
+### Opt-in compiled MF7 output parsing
+
+Construct `NjoyRunner` with `compiled_mf7_output=True` and request
+`selective_endf=True` through Analyzer runner options. When the selected
+sections are MF7/MT2 and MF7/MT4, the shared strict compiled parser decodes
+all of tape24, then the existing MF7 filter retains only those sections.
+Full decoding is intentional: strict selective decoding is incompatible
+with some generated ENDF records in endf-parserpy 0.14.3.
+
+The legacy default, nonselective requests, MT2-only requests and tape26
+MF3 decoding continue to use Python. If the compiled factory falls back at
+construction, the legacy selective path is retained; strict parse errors
+are never retried. The policy is independent of `compiled_base_endf` and
+both native execution reductions. No native decks or physics change.
+
 ## NJOY MF7/MT4 representation contract
 
 `NjoyParser` reads **LASYM** and **LLN** from the produced MF7/MT4 ENDF
@@ -290,3 +375,16 @@ retains MF7/MT2 elastic metadata and leaves MF7/MT4 undecoded. Kernel and
 distribution requests also decode MF7/MT4. Custom parsers should continue
 using the full tape unless they share these section requirements. Processing
 still validates the complete ENDF tape before publishing an MF7 result.
+
+### NJOY batch neutron preprocessing
+
+For the built-in NJOY runner and parser, set
+`runner_kwargs={"reuse_neutron_preprocessing": True, ...}` when calling
+`EnsembleAnalyzer.compute` to share invariant neutron preprocessing over
+stochastic and reference evaluations. Both vibrational and material ensembles
+are supported, with isolated per-sample native sandboxes and unchanged
+sample ordering. Processing owns the cache context and checks input and deck
+identity. Preparation-only, LEAPR-only, single-evaluation, custom-adapter and
+default calls keep the existing behavior. The native transcript of an
+individual cached evaluation covers its sample-specific tail rather than
+repeating the shared preprocessing listing.

@@ -2,6 +2,7 @@
 Batch orchestrator for high-throughput NJOY processing.
 Manages the two-phase pipeline: Spectra -> ENDF (MF7), and ENDF -> ACE.
 """
+from contextlib import nullcontext
 from functools import lru_cache
 import logging
 from pathlib import Path
@@ -565,6 +566,7 @@ class NjoyBatchOrchestrator:
         save_xsdir: bool = True,
         *,
         save_njoy_input: bool = False,
+        reuse_neutron_preprocessing: bool = False,
     ) -> Dict[str, str]:
         """Convert ENDF MF7 tapes to ACE libraries and optional XSDIR entries.
 
@@ -582,6 +584,9 @@ class NjoyBatchOrchestrator:
             Write or replace ``output_dir/njoy_ace.inp`` before running NJOY.
             Reuse the same deck for all jobs, staging a different ``tape70``
             for each sample.
+        reuse_neutron_preprocessing : bool, optional
+            Share native neutron preprocessing across a multi-sample batch.
+            If the shared prefix fails, the batch raises before dispatch.
 
         Returns
         -------
@@ -614,15 +619,25 @@ class NjoyBatchOrchestrator:
             self._save_ace_input(deck, out_dir_path)
             worker_options["deck"] = deck
 
-        results = run_parallel(
-            self._run_single_ace,
-            (
-                ((sample_id, sab_path, config, str(out_dir_path / f"{sample_id}.ace")),
-                 worker_options.copy())
-                for sample_id, sab_path in sab_endf_files.items()
-            ),
-            n_jobs=self.n_jobs, **self._dispatch_limits,
-        )
+        batch = nullcontext()
+        if reuse_neutron_preprocessing and len(sab_endf_files) > 1:
+            processor = NjoyProcessor(njoy_exec=self.njoy_exec)
+            batch = processor.prepare_ace_preprocessing(
+                config["base_endf_path"], config["base_za"], config["base_mat"],
+                config["temperature"],
+            )
+        with batch as prepared:
+            if prepared is not None:
+                worker_options["_preprocessing"] = prepared
+            results = run_parallel(
+                self._run_single_ace,
+                (
+                    ((sample_id, sab_path, config, str(out_dir_path / f"{sample_id}.ace")),
+                     worker_options.copy())
+                    for sample_id, sab_path in sab_endf_files.items()
+                ),
+                n_jobs=self.n_jobs, **self._dispatch_limits,
+            )
 
         successful_aces = {sid: path for sid, path in results if path is not None}
         logger.info(f"Phase 2 Complete: {len(successful_aces)} ACE libraries generated.")
@@ -685,7 +700,7 @@ class NjoyBatchOrchestrator:
 
     def _run_single_ace(
         self, sample_id: str, sab_path: str, config: dict, out_path: str,
-        *, save_xsdir: bool = True, deck: str | None = None,
+        *, save_xsdir: bool = True, deck: str | None = None, _preprocessing=None,
     ):
         """Execute one ACER job in its own NJOY sandbox.
 
@@ -720,6 +735,7 @@ class NjoyBatchOrchestrator:
                 base_endf_path=config['base_endf_path'],
                 tsl_endf_path=sab_path,
                 save_xsdir=save_xsdir,
+                **({"_preprocessing": _preprocessing} if _preprocessing is not None else {}),
             )
             return sample_id, out_path
         except Exception as e:

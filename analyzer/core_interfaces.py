@@ -44,6 +44,10 @@ class BaseRunner(ABC):
         """
         return self.prepare_analysis(runner_kwargs, parser_kwargs)
 
+    def analysis_batch(self, runner_kwargs, parser, sample_count):
+        """Return a context for resources shared by the complete evaluation batch."""
+        return nullcontext(runner_kwargs)
+
     def analysis_block_size(self, runner_kwargs, parser_kwargs, parser) -> int:
         """Return the maximum sequential evaluations per isolated worker call."""
         return 1
