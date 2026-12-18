@@ -12,7 +12,7 @@ from parallel_execution import run_parallel
 
 from common.validation import require_existing_file
 from processing.backends.njoy_processor import NjoyProcessor
-from processing.validators.endf_validator import EndfValidator
+from processing.validators.endf_validator import EndfValidator, ValidatedTslPath
 from processing.deck_builders.leapr_builder import (
     build_leapr_deck,
     build_leapr_deck_from_module,
@@ -464,11 +464,13 @@ class NjoyBatchOrchestrator:
             if not target.is_file():
                 raise RuntimeError("NJOY did not produce an ENDF tape.")
             validator = EndfValidator()
+            validator.retain_metadata = True
             if not validator.validate_sab_tape(file_path=str(target)):
                 raise ValueError("Generated ENDF failed MF7/MT4 validation.")
             if fixed_solid_reference:
                 validator.validate_tsl_temperature(str(target), temperature, sample_id=sample_id)
-            return sample_id, str(target), None
+            verified = getattr(validator, "validated_path", None)
+            return sample_id, verified if isinstance(verified, ValidatedTslPath) else str(target), None
         except Exception as exc:
             target.unlink(missing_ok=True)
             logger.error("Sample %s NJOY LEAPR failed: %s", sample_id, exc)

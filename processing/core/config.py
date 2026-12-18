@@ -8,6 +8,7 @@ import math
 
 from common.validation import require_finite_positive
 from processing.validators.endf_validator import make_endf_parser as _make_ace_endf_parser
+from processing.validators.endf_validator import reusable_tsl_metadata
 
 
 @dataclass
@@ -244,7 +245,9 @@ class AceGenerationConfig:
             If required metadata is missing, invalid, or describes
             unsupported additional moderator species.
         """
-        tape = cls._parse_endf(parser, Path(filename), f"TSL ENDF for {sample_id}")
+        tape = reusable_tsl_metadata(filename, parser)
+        if tape is None:
+            tape = cls._parse_endf(parser, Path(filename), f"TSL ENDF for {sample_id}")
         try:
             inelastic = tape[7][4]
             tsl_mat = cls._positive_endf_identifier(inelastic["MAT"], f"{sample_id} TSL MAT")
