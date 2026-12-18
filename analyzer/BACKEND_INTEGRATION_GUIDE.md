@@ -350,6 +350,12 @@ in force.
 
 ### Bound ensemble analysis memory
 
+Multi-incident-energy aggregation uses a direct stack when every Series has
+the same finite, unique float64 coordinate grid and finite float64 values.
+The original coordinate orientation and sample order are retained. Mixed,
+duplicate, or other coordinate representations keep the general numeric
+conversion, duplicate averaging and interpolation path.
+
 ```python
 analyzer.compute(n_jobs=2, max_in_flight=4, retain_raw=False)
 result = analyzer.extract(["thermo", "xs_total"])
