@@ -70,6 +70,21 @@ class PhononSpectra:
             )
 
     @classmethod
+    def _from_ordered_sample(cls, energy_grid, density):
+        """Construct an internally ordered zero-origin sample and normalize it.
+
+        The ensemble owns an already sorted float64 grid. Copy the physical
+        prefix to maintain independent mutable samples, retain all existing
+        physical checks and use exactly the public constructor's normalization.
+        """
+        spectrum = cls.__new__(cls)
+        spectrum.original_starts_at_zero = True
+        spectrum._pdos = pd.Series(density.copy(), index=energy_grid.copy())
+        spectrum._validate()
+        spectrum.normalize(target_area=1.0)
+        return spectrum
+
+    @classmethod
     def from_standardized(
         cls, energy_grid, density, *, original_starts_at_zero: bool,
         normalized: bool = True,

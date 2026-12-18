@@ -207,3 +207,30 @@ def test_validator_rejects_bad_control_record_with_compiled_parser(tsl_tape, rep
     assert validator.validate_sab_tape(str(corrupt)) is False
     # Reuse after failure must not carry parser state into the next tape.
     assert validator.validate_sab_tape(str(tsl_tape)) is True
+
+def test_validated_tsl_receipt_reuses_only_exact_unchanged_tape(tsl_tape):
+    import pickle
+    from unittest.mock import patch
+    from processing.core.config import AceGenerationConfig
+    from processing.validators.endf_validator import reusable_tsl_metadata, ValidatedTslPath
+
+    parser = make_endf_parser()
+    expected = AceGenerationConfig._read_tsl_metadata(parser, "sample", str(tsl_tape))
+    validator = EndfValidator(retain_metadata=True)
+    assert validator.validate_sab_tape(str(tsl_tape))
+    verified = pickle.loads(pickle.dumps(validator.validated_path))
+    assert isinstance(verified, ValidatedTslPath)
+    assert verified == str(tsl_tape)
+    assert reusable_tsl_metadata(str(tsl_tape), parser) is None
+    with patch.object(AceGenerationConfig, "_parse_endf", side_effect=AssertionError("decoded twice")):
+        assert AceGenerationConfig._read_tsl_metadata(parser, "sample", verified) == expected
+    # Any write/replacement invalidates the receipt, even byte-identical.
+    original = tsl_tape.read_bytes()
+    tsl_tape.unlink()
+    tsl_tape.write_bytes(original)
+    assert reusable_tsl_metadata(verified, parser) is None
+    assert AceGenerationConfig._read_tsl_metadata(parser, "sample", verified) == expected
+    tsl_tape.write_text("invalid", encoding="ascii")
+    assert reusable_tsl_metadata(verified, parser) is None
+    assert not validator.validate_sab_tape(str(tsl_tape))
+    assert validator.validated_path is None

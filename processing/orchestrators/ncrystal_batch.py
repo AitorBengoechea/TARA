@@ -22,7 +22,7 @@ from common.validation import require_existing_file
 from processing.backends.ncrystal_processor import NcrystalProcessor
 from input_output.ncrystal.liquids import (load_liquid_ncmat, parse_custom_liquids, replace_vdos)
 from input_output.ncrystal.material_adapter import fold_solidlike_vdos
-from processing.validators.endf_validator import EndfValidator
+from processing.validators.endf_validator import EndfValidator, ValidatedTslPath
 from input_output.ncrystal.writer import NCrystalWriter  # Assuming this maps to your I/O layer
 from core.data.input_pdos import PhononSpectra
 
@@ -485,9 +485,12 @@ class NcrystalBatchOrchestrator:
                 expected_atom_label=target_lbl,
             )
             # A new validator per worker avoids sharing parser state.
-            if not EndfValidator().validate_sab_tape(file_path=output_path):
+            validator = EndfValidator()
+            validator.retain_metadata = True
+            if not validator.validate_sab_tape(file_path=output_path):
                 raise ValueError(f"Generated ENDF is missing valid MF7/MT4: {output_path}")
-            return sample_id, output_path, None
+            verified = getattr(validator, "validated_path", None)
+            return sample_id, verified if isinstance(verified, ValidatedTslPath) else output_path, None
         except Exception as exc:
             # Do not leave a stale/partial tape masquerading as a valid result.
             Path(output_path).unlink(missing_ok=True)

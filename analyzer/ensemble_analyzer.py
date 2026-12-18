@@ -399,6 +399,10 @@ class EnsembleAnalyzer:
         if not series_by_sample:
             raise ValueError("At least one series is required for alignment.")
 
+        common_grid = EnsembleAnalyzer._try_stack_common_grid(series_by_sample)
+        if common_grid is not None:
+            return common_grid
+
         prepared_series = [
             (
                 int(sample_index),
@@ -414,6 +418,47 @@ class EnsembleAnalyzer:
         )
         canonical_index = canonical_series.index.copy()
         return EnsembleAnalyzer._stack_interpolated_series(prepared_series, canonical_index)
+
+    @staticmethod
+    def _try_stack_common_grid(
+        series_by_sample: Sequence[tuple[int, pd.Series]],
+    ) -> pd.DataFrame | None:
+        """Stack finite float64 series sharing one unique coordinate grid.
+
+        Return None for other representations or grids so the normal
+        conversion, duplicate averaging and interpolation still apply. Exact
+        coordinate matches retain the first grid's orientation and values at
+        its own nodes, without sorting or interpolating each realization.
+        """
+        first = series_by_sample[0][1]
+        if type(first) is not pd.Series or first.index.dtype != np.dtype(np.float64):
+            return None
+        grid = first.index.to_numpy(copy=False)
+        if not np.isfinite(grid).all() or not first.index.is_unique:
+            return None
+
+        indices = []
+        rows = []
+        for sample_index, series in series_by_sample:
+            # Restrict the shortcut to native float64 arrays. Other dtypes
+            # keep the established conversion and validation semantics.
+            if (type(series) is not pd.Series
+                    or series.index.dtype != np.dtype(np.float64)
+                    or series.dtype != np.dtype(np.float64)):
+                return None
+            if (series.index is not first.index
+                    and not np.array_equal(series.index.to_numpy(copy=False), grid)):
+                return None
+            indices.append(int(sample_index))
+            values = series.to_numpy(copy=False)
+            require_finite_array(values, message="Kinematic result values must be finite.")
+            rows.append(values)
+
+        return pd.DataFrame(
+            np.stack(rows),
+            index=pd.Index(indices, name="Sample_Index"),
+            columns=pd.Index(grid.copy()),
+        )
 
     @staticmethod
     def _stack_interpolated_series(
