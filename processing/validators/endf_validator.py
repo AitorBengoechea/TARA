@@ -161,18 +161,24 @@ class EndfValidator:
         self.retain_metadata = retain_metadata
         self.validated_path = None
 
-    def validate_sab_tape(self, file_path: str) -> bool:
+    def validate_sab_tape(self, file_path: str, *, expected_za: int | None = None) -> bool:
         """
         Check an ENDF file for the MF7/MT4 thermal-inelastic section.
 
         The parser returns a single-material dictionary keyed first by MF and
         then by MT. This check verifies section presence after parsing, not
-        the physical consistency of the thermal-scattering data.
+        the physical consistency of the thermal-scattering data. When an
+        expected native elemental ZA is supplied, all applicable identity
+        records must agree with it.
 
         Parameters
         ----------
         file_path : str
             Path to the ENDF file to validate.
+        expected_za : int, optional
+            Exact native elemental ZA required in MF1/MT451, MF7/MT4 and
+            MF7/MT2 (when present). Omit to preserve the generic thermal-tape
+            validation policy.
 
         Returns
         -------
@@ -193,6 +199,12 @@ class EndfValidator:
             # For a single-material file, parsefile() maps MF numbers directly
             # to dictionaries of MT sections (there is no outer MAT level).
             valid = 7 in tape_data and 4 in tape_data[7]
+            if valid and expected_za is not None:
+                valid = (
+                    tape_data[1][451]["ZA"] == expected_za
+                    and tape_data[7][4]["ZA"] == expected_za
+                    and (2 not in tape_data[7] or tape_data[7][2]["ZA"] == expected_za)
+                )
             if valid and self.retain_metadata:
                 receipt = _make_tsl_receipt(path, self.parser, tape_data, identity)
                 if receipt is not None:
