@@ -9,6 +9,7 @@ import math
 from common.validation import require_finite_positive
 from processing.validators.endf_validator import make_endf_parser as _make_ace_endf_parser
 from processing.validators.endf_validator import reusable_tsl_metadata
+from processing.validators.neutron_pairing import validate_native_solid_pairing
 
 
 @dataclass
@@ -182,7 +183,7 @@ class AceGenerationConfig:
         return data
 
     @classmethod
-    def _read_base_metadata(cls, parser, base_path: Path) -> tuple[int, int]:
+    def _read_base_metadata(cls, parser, base_path: Path) -> tuple[int, int, Mapping]:
         """Extract the base evaluation identifiers from MF1/MT451.
 
         Parameters
@@ -194,8 +195,8 @@ class AceGenerationConfig:
 
         Returns
         -------
-        tuple of int
-            Base ZA and MAT identifiers, respectively.
+        tuple of int, int, Mapping
+            Base ZA, MAT and parsed MF1/MT451 metadata, respectively.
 
         Raises
         ------
@@ -210,6 +211,7 @@ class AceGenerationConfig:
             return (
                 cls._positive_endf_identifier(header["ZA"], "base ZA"),
                 cls._positive_endf_identifier(header["MAT"], "base MAT"),
+                header,
             )
         except (KeyError, TypeError) as exc:
             raise ValueError("Base ENDF is missing MF1/MT451 ZA/MAT metadata.") from exc
@@ -218,6 +220,7 @@ class AceGenerationConfig:
     def _read_tsl_metadata(
         cls, parser, sample_id: str, filename: str,
         *, allow_additional_scatterers: bool = False,
+        base_header: Mapping | None = None, expected_component: str | None = None,
     ) -> tuple[int, int, int, int]:
         """Extract NJOY metadata from one thermal-scattering ENDF tape.
 
@@ -231,6 +234,10 @@ class AceGenerationConfig:
             Path to the thermal-scattering ENDF tape.
         allow_additional_scatterers : bool, optional
             Permit additional scatterers in an explicitly selected ACE model.
+        base_header : Mapping or None, optional
+            Parsed base neutron MF1/MT451 for compatibility validation.
+        expected_component : str or None, optional
+            Explicit selected native H or C component.
 
         Returns
         -------
@@ -263,7 +270,10 @@ class AceGenerationConfig:
             ) from exc
 
         try:
-            ns = int(inelastic["NS"])
+            raw_ns = inelastic["NS"]
+            ns = int(raw_ns)
+            if ns != raw_ns:
+                raise ValueError("Noninteger atom-type count.")
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(
                 f"TSL ENDF for {sample_id} has no valid MF7/MT4 NS atom-type "
@@ -276,6 +286,14 @@ class AceGenerationConfig:
                 f"TSL ENDF for {sample_id} declares NS={ns} additional atom "
                 "types. Their moderator ZA entries require explicit AceGenerationConfig settings."
             )
+
+        if base_header is not None:
+            try:
+                validate_native_solid_pairing(
+                    tape, base_header, expected_component=expected_component,
+                )
+            except (ValueError, KeyError, TypeError, IndexError) as exc:
+                raise ValueError(f"Neutron pairing failed for {sample_id}: {exc}") from exc
 
         lthr = cls._read_elastic_flag(tape, sample_id)
         return tsl_mat, natom, lthr, ns
@@ -309,6 +327,7 @@ class AceGenerationConfig:
     def _read_shared_tsl_metadata(
         cls, parser, tsl_endf_files: Mapping[str, str],
         *, allow_additional_scatterers: bool = False,
+        base_header: Mapping | None = None, expected_component: str | None = None,
     ) -> tuple[int, int, int]:
         """Check that all TSL samples share one ACE configuration.
 
@@ -320,6 +339,10 @@ class AceGenerationConfig:
             Mapping of sample identifiers to TSL ENDF file paths.
         allow_additional_scatterers : bool, optional
             Accept secondary species only with explicit handling.
+        base_header : Mapping or None, optional
+            Parsed base neutron MF1/MT451 for compatibility validation.
+        expected_component : str or None, optional
+            Explicit selected native H or C component.
 
         Returns
         -------
@@ -336,6 +359,7 @@ class AceGenerationConfig:
             metadata = cls._read_tsl_metadata(
                 parser, sample_id, filename,
                 allow_additional_scatterers=allow_additional_scatterers,
+                base_header=base_header, expected_component=expected_component,
             )
             if shared is None:
                 shared = metadata
@@ -422,12 +446,15 @@ class AceGenerationConfig:
         mti: int | None = None,
         mte: int | None = None,
         allow_additional_scatterers: bool = False,
+        expected_component: str | None = None,
     ) -> "AceGenerationConfig":
         """Build an ACE configuration from neutron and TSL ENDF evaluations.
 
         Automatic inference supports one principal scattering species
         (MF7/MT4 ``NS=0``). Additional moderator species require explicit
         validation with ``allow_additional_scatterers=True`` and ``mti``.
+        Natural H/C single-species tapes require H-1/C-12 neutron data.
+        An explicit component additionally requires the native elemental tape.
 
         Parameters
         ----------
@@ -452,6 +479,9 @@ class AceGenerationConfig:
             Explicit ACER elastic MT; use zero when absent.
         allow_additional_scatterers : bool, optional
             Permit secondary species in a verified principal-only ACE model.
+        expected_component : {"H", "C"} or None, optional
+            Expected native elemental tape; require exact target identity,
+            NS=0 and NATOM=1 for selected-component processing.
 
         Returns
         -------
@@ -475,10 +505,11 @@ class AceGenerationConfig:
             raise FileNotFoundError(f"Base ENDF evaluation is missing or empty: {base_path}")
 
         parser = _make_ace_endf_parser()
-        base_za, base_mat = cls._read_base_metadata(parser, base_path)
+        base_za, base_mat, base_header = cls._read_base_metadata(parser, base_path)
         tsl_mat, natom, lthr = cls._read_shared_tsl_metadata(
             parser, tsl_endf_files,
             allow_additional_scatterers=allow_additional_scatterers,
+            base_header=base_header, expected_component=expected_component,
         )
         resolved_mti, resolved_mte = cls._resolve_inferred_reactions(
             lthr, mti, mte, allow_additional_scatterers,

@@ -158,7 +158,23 @@ structure and required sections, not the physical accuracy of a scattering law.
 ## ACE handoff
 
 `AceGenerationConfig.from_endf` derives shared ACE settings from the base
-neutron evaluation and the sample MF7 files. `UniversalAcePipeline.run`
+neutron evaluation and the sample MF7 files. For natural H/C single-species
+tapes it checks MF1/MF7 elemental identity and requires the ground-state
+incident-neutron evaluation for H-1/C-12 respectively. This is the explicit
+dominant-isotope approximation for selected native H/C and graphite, not
+an arbitrary same-element or AWR-based pairing. Isotope-specific H/C
+legacy tapes require their own isotope ZA. Pass
+`expected_component="H"` or `expected_component="C"` to additionally require
+the native selected elemental identity, NS=0, NATOM=1 and consistent
+principal mass ratio. The same factory can be used before THERMR-only
+processing. Selection of one thermal component does not represent the
+complete compound; companion evaluations and elastic allocation are not
+qualified by this check. Other legacy and explicitly configured
+additional-scatterer models retain their prior policy. The low-level raw
+deck and manually constructed configuration interfaces do not infer pairing.
+Input files must remain unchanged after inference and during processing.
+
+`UniversalAcePipeline.run`
 then consumes the sample-to-path mapping for execution. Select
 `save_njoy_input=True` to write the shared deck to `output_dir/njoy_ace.inp`.
 To replay it, use a separate working directory with the base evaluation staged

@@ -53,6 +53,8 @@ class _TslValidationReceipt:
     natom: int | float
     ns: int | float
     lthr: int | float | None
+    # Compact principal identity records; None denotes a missing field.
+    pairing_identity: tuple
 
 
 class ValidatedTslPath(str):
@@ -90,6 +92,35 @@ def _parser_policy(parser):
         return None
 
 
+def _pairing_identity(tape):
+    """Retain scalar identity fields used by ACE neutron pairing.
+
+    Parameters
+    ----------
+    tape : Mapping
+        Fully decoded ENDF evaluation.
+
+    Returns
+    -------
+    tuple
+        MF1/MT451, MF7/MT4 and optional MF7/MT2 (ZA, AWR) fields,
+        plus the MF7/MT4 principal atom mass ratio B(3).
+    """
+    header = tape.get(1, {}).get(451, {})
+    inelastic = tape[7][4]
+    elastic = tape[7].get(2, {})
+    try:
+        principal_awr = inelastic["B"][3]
+    except (KeyError, IndexError, TypeError):
+        principal_awr = None
+    return (
+        (header.get("ZA"), header.get("AWR")),
+        (inelastic.get("ZA"), inelastic.get("AWR")),
+        (elastic.get("ZA"), elastic.get("AWR")),
+        principal_awr,
+    )
+
+
 def _make_tsl_receipt(path, parser, tape, identity):
     # Reuse only a complete compact record. Invalid/incomplete metadata is
     # handled by the original ACE inference, with its own contextual errors.
@@ -105,9 +136,11 @@ def _make_tsl_receipt(path, parser, tape, identity):
             return None
         policy = _parser_policy(parser)
         if policy is not None:
-            return _TslValidationReceipt(identity, policy, mat, natom, ns, lthr)
+            return _TslValidationReceipt(
+                    identity, policy, mat, natom, ns, lthr, _pairing_identity(tape),
+                )
         return None
-    except (KeyError, TypeError, IndexError, ValueError):
+    except (AttributeError, KeyError, TypeError, IndexError, ValueError):
         return None
 
 
@@ -122,10 +155,14 @@ def reusable_tsl_metadata(path, parser):
     receipt = path.receipt
     if receipt.parser_policy != _parser_policy(parser) or _file_identity(path) != receipt.identity:
         return None
-    thermal = {4: {"MAT": receipt.mat, "B": {6: receipt.natom}, "NS": receipt.ns}}
+    header, inelastic, elastic, principal_awr = receipt.pairing_identity
+    thermal = {4: {
+        "MAT": receipt.mat, "B": {3: principal_awr, 6: receipt.natom},
+        "NS": receipt.ns, "ZA": inelastic[0], "AWR": inelastic[1],
+    }}
     if receipt.lthr is not None:
-        thermal[2] = {"LTHR": receipt.lthr}
-    return {7: thermal}
+        thermal[2] = {"LTHR": receipt.lthr, "ZA": elastic[0], "AWR": elastic[1]}
+    return {1: {451: {"ZA": header[0], "AWR": header[1]}}, 7: thermal}
 
 
 class EndfValidator:
