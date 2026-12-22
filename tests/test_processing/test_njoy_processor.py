@@ -333,3 +333,16 @@ def test_analysis_serialization_uses_requested_temperature(tmp_path, full):
     assert serialize.call_args.kwargs["temperature"] == 293.6
     assert serialize.call_args.kwargs["export_full_spectra"] is full
     assert build.call_args.kwargs["temperature"] == 293.6
+
+@patch("processing.backends.njoy_processor.subprocess.Popen")
+def test_njoy_interrupted_communication_reaps_process(mock_popen, tmp_path):
+    process = mock_popen.return_value
+    process.communicate.side_effect = KeyboardInterrupt
+    process.poll.return_value = None
+    processor = _processor(tmp_path)
+    with pytest.raises(KeyboardInterrupt):
+        with processor.execute("interrupted deck"):
+            pytest.fail("An interrupted process cannot yield a result.")
+    process.kill.assert_called_once_with()
+    process.wait.assert_called_once_with()
+    assert not list(tmp_path.glob("njoy_*"))

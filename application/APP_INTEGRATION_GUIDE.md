@@ -225,3 +225,12 @@ For exact legacy numerical results, specify `sampling_method = "monte_carlo"`.
 See the [sampling configuration tests](../tests/test_application/test_sampling_configuration.py),
 [configuration tests](../tests/test_application/test_configuration.py), and
 [liquid workflow tests](../tests/test_application/test_liquid_workflows.py).
+
+
+The run manifest includes SHA-256 fingerprints of the resolved input files,
+staged built-in NCMAT when applicable, NJOY executable, and resulting ACE
+files, as well as Python and distribution versions and available VCS commit
+IDs. It retains solid requested/effective elastic modes when the Processing
+receipt supplies them. A change to a fingerprinted input during the run
+prevents publication of a successful manifest. The completed JSON receipt is
+published atomically.

@@ -172,3 +172,33 @@ def test_bad_submission_limits(limit):
     """Reject invalid window sizes before consuming inputs."""
     with pytest.raises(ValueError, match="max_in_flight"):
         parallel.run_parallel(_double, (), n_jobs=1, max_in_flight=limit)
+
+def test_bounded_failure_does_not_admit_later_windows(monkeypatch):
+    """Preserve the accepted bounded scheduling policy on worker failure."""
+    import joblib
+
+    seen = []
+    def calls():
+        for number in range(5):
+            seen.append(number)
+            yield ((number,), {})
+
+    class FailedPool:
+        def __init__(self, *, n_jobs):
+            assert n_jobs == 2
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def __call__(self, jobs):
+            assert len(jobs) == 2
+            raise RuntimeError("worker failed")
+
+    monkeypatch.setattr(parallel, "resolve_n_jobs", lambda _: 2)
+    monkeypatch.setattr(joblib, "Parallel", FailedPool)
+    with pytest.raises(RuntimeError, match="worker failed"):
+        parallel.run_parallel(_double, calls(), n_jobs=2, max_in_flight=2)
+    assert seen == [0, 1]

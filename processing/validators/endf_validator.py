@@ -53,6 +53,8 @@ class _TslValidationReceipt:
     natom: int | float
     ns: int | float
     lthr: int | float | None
+    # Compact principal identity records; None denotes a missing field.
+    pairing_identity: tuple
 
 
 class ValidatedTslPath(str):
@@ -90,6 +92,35 @@ def _parser_policy(parser):
         return None
 
 
+def _pairing_identity(tape):
+    """Retain scalar identity fields used by ACE neutron pairing.
+
+    Parameters
+    ----------
+    tape : Mapping
+        Fully decoded ENDF evaluation.
+
+    Returns
+    -------
+    tuple
+        MF1/MT451, MF7/MT4 and optional MF7/MT2 (ZA, AWR) fields,
+        plus the MF7/MT4 principal atom mass ratio B(3).
+    """
+    header = tape.get(1, {}).get(451, {})
+    inelastic = tape[7][4]
+    elastic = tape[7].get(2, {})
+    try:
+        principal_awr = inelastic["B"][3]
+    except (KeyError, IndexError, TypeError):
+        principal_awr = None
+    return (
+        (header.get("ZA"), header.get("AWR")),
+        (inelastic.get("ZA"), inelastic.get("AWR")),
+        (elastic.get("ZA"), elastic.get("AWR")),
+        principal_awr,
+    )
+
+
 def _make_tsl_receipt(path, parser, tape, identity):
     # Reuse only a complete compact record. Invalid/incomplete metadata is
     # handled by the original ACE inference, with its own contextual errors.
@@ -105,9 +136,11 @@ def _make_tsl_receipt(path, parser, tape, identity):
             return None
         policy = _parser_policy(parser)
         if policy is not None:
-            return _TslValidationReceipt(identity, policy, mat, natom, ns, lthr)
+            return _TslValidationReceipt(
+                    identity, policy, mat, natom, ns, lthr, _pairing_identity(tape),
+                )
         return None
-    except (KeyError, TypeError, IndexError, ValueError):
+    except (AttributeError, KeyError, TypeError, IndexError, ValueError):
         return None
 
 
@@ -122,10 +155,14 @@ def reusable_tsl_metadata(path, parser):
     receipt = path.receipt
     if receipt.parser_policy != _parser_policy(parser) or _file_identity(path) != receipt.identity:
         return None
-    thermal = {4: {"MAT": receipt.mat, "B": {6: receipt.natom}, "NS": receipt.ns}}
+    header, inelastic, elastic, principal_awr = receipt.pairing_identity
+    thermal = {4: {
+        "MAT": receipt.mat, "B": {3: principal_awr, 6: receipt.natom},
+        "NS": receipt.ns, "ZA": inelastic[0], "AWR": inelastic[1],
+    }}
     if receipt.lthr is not None:
-        thermal[2] = {"LTHR": receipt.lthr}
-    return {7: thermal}
+        thermal[2] = {"LTHR": receipt.lthr, "ZA": elastic[0], "AWR": elastic[1]}
+    return {1: {451: {"ZA": header[0], "AWR": header[1]}}, 7: thermal}
 
 
 class EndfValidator:
@@ -161,18 +198,24 @@ class EndfValidator:
         self.retain_metadata = retain_metadata
         self.validated_path = None
 
-    def validate_sab_tape(self, file_path: str) -> bool:
+    def validate_sab_tape(self, file_path: str, *, expected_za: int | None = None) -> bool:
         """
         Check an ENDF file for the MF7/MT4 thermal-inelastic section.
 
         The parser returns a single-material dictionary keyed first by MF and
         then by MT. This check verifies section presence after parsing, not
-        the physical consistency of the thermal-scattering data.
+        the physical consistency of the thermal-scattering data. When an
+        expected native elemental ZA is supplied, all applicable identity
+        records must agree with it.
 
         Parameters
         ----------
         file_path : str
             Path to the ENDF file to validate.
+        expected_za : int, optional
+            Exact native elemental ZA required in MF1/MT451, MF7/MT4 and
+            MF7/MT2 (when present). Omit to preserve the generic thermal-tape
+            validation policy.
 
         Returns
         -------
@@ -193,6 +236,12 @@ class EndfValidator:
             # For a single-material file, parsefile() maps MF numbers directly
             # to dictionaries of MT sections (there is no outer MAT level).
             valid = 7 in tape_data and 4 in tape_data[7]
+            if valid and expected_za is not None:
+                valid = (
+                    tape_data[1][451]["ZA"] == expected_za
+                    and tape_data[7][4]["ZA"] == expected_za
+                    and (2 not in tape_data[7] or tape_data[7][2]["ZA"] == expected_za)
+                )
             if valid and self.retain_metadata:
                 receipt = _make_tsl_receipt(path, self.parser, tape_data, identity)
                 if receipt is not None:

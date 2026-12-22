@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 from processing.orchestrators import ncrystal_batch
 from processing.orchestrators.ncrystal_batch import NcrystalBatchOrchestrator
+from processing.validators.endf_validator import ValidatedTslPath
 from pathlib import Path
 from unittest.mock import MagicMock
 from joblib import parallel_backend
@@ -69,7 +70,9 @@ def test_solid_batch_prepares_template_once_per_batch(tmp_path):
          patch.object(ncrystal_batch, "EndfValidator") as validator_cls:
         processor = processor_cls.return_value
         processor.prepare_sample_material.return_value = ("transient.ncmat", "C", None, None)
-        validator_cls.return_value.validate_sab_tape.return_value = True
+        processor.generate_sab_tape.side_effect = (
+            lambda **kwargs: ValidatedTslPath(kwargs["output_endf_path"])
+        )
 
         for batch_count in (1, 2):
             outputs = batch.generate_ensemble_sab_tapes(
@@ -82,7 +85,26 @@ def test_solid_batch_prepares_template_once_per_batch(tmp_path):
             assert processor.prepare_sample_material.call_count == 3 * batch_count
             processor.create_analysis_state.assert_not_called()
             assert processor.cleanup_analysis_file.call_count == 3 * batch_count
+            assert not hasattr(ncrystal_batch._solid_template_cache, "entry")
 
+
+
+def test_serial_template_cache_is_released_after_dispatch_failure(tmp_path):
+    template = tmp_path / "graphite.ncmat"
+    template.write_text("NCMAT", encoding="utf-8")
+    batch = NcrystalBatchOrchestrator(n_jobs=1)
+
+    def interrupted(worker, calls, **kwargs):
+        # Simulate one cached template followed by a dispatch exception.
+        batch_id = worker.keywords["batch_id"]
+        ncrystal_batch._solid_template_cache.entry = ((batch_id, str(template), 293.6), object())
+        raise RuntimeError("interrupted dispatch")
+
+    with patch.object(ncrystal_batch, "run_parallel", side_effect=interrupted):
+        with pytest.raises(RuntimeError, match="interrupted dispatch"):
+            batch.generate_ensemble_sab_tapes(DummyEnsemble(2), str(tmp_path / "endf"),
+                                              str(template), 293.6, "C")
+    assert not hasattr(ncrystal_batch._solid_template_cache, "entry")
 
 
 @pytest.mark.parametrize("include_reference", [True, False])
@@ -148,7 +170,9 @@ def test_worker_validates_and_always_cleans_temporary_ncmat(tmp_path):
          patch("processing.orchestrators.ncrystal_batch.EndfValidator") as validator_cls:
         processor = processor_cls.return_value
         processor.prepare_sample_material.return_value = (filepath, "C", None, None)
-        validator_cls.return_value.validate_sab_tape.return_value = True
+        processor.generate_sab_tape.return_value = ValidatedTslPath(
+            str(tmp_path / "sample_000_sab.endf"),
+        )
         result = NcrystalBatchOrchestrator._generate_tape_from_template(
             sample_id="sample_000", sample_index=0, spectrum="spectrum",
             output_path=str(tmp_path / "sample_000_sab.endf"),
@@ -164,21 +188,27 @@ def test_worker_validates_and_always_cleans_temporary_ncmat(tmp_path):
             output_endf_path=str(tmp_path / "sample_000_sab.endf"),
             elastic_mode="mixed",
             expected_atom_label="C",
+            return_validated_path=True,
         )
+        validator_cls.assert_not_called()
+        assert isinstance(result[1], ValidatedTslPath)
         processor.cleanup_analysis_file.assert_called_once_with(filepath=filepath)
 
 
 @pytest.mark.parametrize("conversion_fails", [False, True])
 def test_worker_rejects_invalid_endf_and_removes_output(tmp_path, conversion_fails):
     output = tmp_path / "sample_000_sab.endf"
-    output.write_text("invalid", encoding="utf-8")
     filepath = str(tmp_path / "temporary.ncmat")
     with patch("processing.orchestrators.ncrystal_batch.NcrystalProcessor") as processor_cls, \
          patch("processing.orchestrators.ncrystal_batch.EndfValidator") as validator_cls:
         processor_cls.return_value.prepare_sample_material.return_value = (filepath, "C", None, None)
-        validator_cls.return_value.validate_sab_tape.return_value = False
-        if conversion_fails:
-            processor_cls.return_value.generate_sab_tape.side_effect = RuntimeError("conversion failed")
+        def generate(**kwargs):
+            if conversion_fails:
+                raise RuntimeError("conversion failed")
+            output.write_text("invalid", encoding="utf-8")
+            return None
+
+        processor_cls.return_value.generate_sab_tape.side_effect = generate
         result = NcrystalBatchOrchestrator._generate_tape_from_template(
             sample_id="sample_000", sample_index=0, spectrum="spectrum",
             output_path=str(output), base_ncmat_file="graphite.ncmat",
@@ -186,8 +216,23 @@ def test_worker_rejects_invalid_endf_and_removes_output(tmp_path, conversion_fai
         )
     assert result[1] is None
     assert not output.exists()
+    validator_cls.assert_not_called()
     processor_cls.return_value.create_analysis_state.assert_not_called()
     processor_cls.return_value.cleanup_analysis_file.assert_called_once_with(filepath=filepath)
+
+
+def test_worker_preserves_existing_endf(tmp_path):
+    output = tmp_path / "sample_000_sab.endf"
+    output.write_text("existing tape", encoding="utf-8")
+    with patch("processing.orchestrators.ncrystal_batch.NcrystalProcessor") as processor_cls:
+        result = NcrystalBatchOrchestrator._generate_tape_from_template(
+            sample_id="sample_000", sample_index=0, spectrum="spectrum",
+            output_path=str(output), base_ncmat_file="graphite.ncmat",
+            temperature=293.6, atom_label="C", elastic_mode="mixed",
+        )
+    assert result[1] is None and "FileExistsError" in result[2]
+    assert output.read_text(encoding="utf-8") == "existing tape"
+    processor_cls.assert_not_called()
 
 
 def test_batch_requires_reference(tmp_path):
@@ -224,7 +269,7 @@ def test_ncrystal_batch_fault_tolerance(mock_validate, mock_writer_class, mock_g
 
     Verifies that NcrystalBatchOrchestrator.process_ensemble:
     - Traps and logs backend execution errors during tape generation without aborting the batch.
-    - Discards samples that fail post-generation ENDF MF7 validation.
+    - Discards samples that fail component-aware ENDF validation.
     - Successfully aggregates and returns only valid generated tape paths.
     """
     orchestrator = NcrystalBatchOrchestrator(n_jobs=2)
@@ -246,11 +291,10 @@ def test_ncrystal_batch_fault_tolerance(mock_validate, mock_writer_class, mock_g
     def fake_generate(*args, **kwargs):
         if "sample_crash" in kwargs.get("material_name", ""):
             raise RuntimeError("NCrystal physics exception")
+        if "sample_invalid" in kwargs.get("material_name", ""):
+            raise RuntimeError("Invalid generated ENDF")
+        return ValidatedTslPath(kwargs["output_endf_path"])
     mock_generate.side_effect = fake_generate
-    
-    def fake_validate(out_path):
-        return "sample_invalid" not in out_path
-    mock_validate.side_effect = fake_validate
     
     out_dir = tmp_path / "ncrystal_outputs"
     
@@ -262,7 +306,7 @@ def test_ncrystal_batch_fault_tolerance(mock_validate, mock_writer_class, mock_g
     assert "sample_good" in results
     assert "sample_crash" not in results
     assert "sample_invalid" not in results
-    assert mock_validate.call_count == 2
+    mock_validate.assert_not_called()
 
 
 # ==========================================

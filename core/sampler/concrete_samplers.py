@@ -954,6 +954,7 @@ class VibrationSampler:
             sampling_blocks=sampling_blocks,
             reference=self.base_spectra,
             auto_normalize_samples=auto_normalize_samples,
+            _take_ownership=True,
         )
 
     def _build_ensemble_capacity_grid(self, max_multiplier: float = 1.0) -> np.ndarray:

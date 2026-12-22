@@ -328,6 +328,8 @@ class SpectraEnsemble:
         sampling_blocks: Sequence[SamplingBlock],
         reference: Optional[PhononSpectra] = None,
         auto_normalize_samples: bool = True,
+        *,
+        _take_ownership: bool = False,
     ) -> None:
         """Initialize a stochastic spectrum ensemble on a shared energy grid.
 
@@ -359,9 +361,17 @@ class SpectraEnsemble:
         blocks = tuple(sampling_blocks)
         self._validate_generation_metadata(generation, blocks)
 
+        if np.iscomplexobj(energy_grid) or np.iscomplexobj(density_matrix):
+            raise ValueError("Spectrum arrays must be real.")
         energy_grid = np.asarray(energy_grid, dtype=np.float64)
         density_matrix = np.asarray(density_matrix, dtype=np.float64)
-        sample_lengths = np.asarray(sample_lengths, dtype=np.int64)
+        sample_lengths = np.asarray(sample_lengths)
+        if sample_lengths.dtype.kind not in "iu":
+            raise ValueError("sample_lengths must contain integers.")
+        # Validate before converting unsigned values to signed storage.
+        if np.any(sample_lengths > energy_grid.size):
+            raise ValueError("Every sample length must be between 2 and the canonical grid length.")
+        sample_lengths = sample_lengths.astype(np.int64, copy=False)
 
         n_samples = generation.n_samples
         self._validate_sample_arrays(
@@ -369,9 +379,10 @@ class SpectraEnsemble:
         )
         self._validate_block_coverage(blocks, n_samples)
 
-        # Own the coordinate and length arrays while retaining the sampler's matrix.
+        # Public construction owns a snapshot. The internal sampler transfers
+        # its newly allocated matrix to avoid doubling peak ensemble storage.
         self._energy_grid = np.ascontiguousarray(energy_grid).copy()
-        self._density_matrix = density_matrix
+        self._density_matrix = density_matrix if _take_ownership else density_matrix.copy()
         self._sample_lengths = np.ascontiguousarray(sample_lengths).copy()
         self._sampling_blocks = blocks
 
@@ -379,8 +390,7 @@ class SpectraEnsemble:
         self.generation = generation
         self._auto_normalize_samples = bool(auto_normalize_samples)
 
-        # Build pandas views only when a caller requests them.
-        self._pdos_cache: Optional[pd.DataFrame] = None
+        # Expand per-sample provenance only when requested.
         self._sample_info_cache: Optional[pd.DataFrame] = None
 
     @staticmethod
@@ -462,6 +472,35 @@ class SpectraEnsemble:
                 "Every sample length must be between 2 and the canonical grid length."
             )
 
+        # Bound temporary work independently of ensemble size and keep the
+        # interval buffer small. All rows, including padding, remain validated.
+        rows_per_chunk = max(1, 256_000 // energy_grid.size)
+        columns = np.arange(energy_grid.size)
+        widths = np.diff(energy_grid)
+        for start in range(0, n_samples, rows_per_chunk):
+            rows = density_matrix[start:start + rows_per_chunk]
+            lengths = sample_lengths[start:start + rows_per_chunk]
+            # Unlike nanmin/nanmax, these reductions propagate NaNs. They
+            # detect nonfinite and negative densities without full-size masks.
+            if not rows.min() >= 0.0 or not np.isfinite(rows.max()):
+                raise ValueError("density_matrix must contain finite nonnegative values.")
+            # Only columns beyond the shortest physical support can be padding.
+            first_pad = int(lengths.min())
+            padding = columns[None, first_pad:] >= lengths[:, None]
+            if np.any(padding & (rows[:, first_pad:] != 0.0)):
+                raise ValueError("density_matrix must be zero beyond each physical sample length.")
+            # Preserve the trapezoid arithmetic and exclude the interval from
+            # the last physical value to padding, even when that value is nonzero.
+            with np.errstate(over="ignore", invalid="ignore"):
+                areas = np.add(rows[:, 1:], rows[:, :-1])
+                np.multiply(widths, areas, out=areas)
+                areas /= 2.0
+                tail = areas[:, first_pad - 1:]
+                tail[padding] = 0.0
+                integrals = areas.sum(axis=1)
+            if np.any(~np.isfinite(integrals)) or np.any(integrals <= 0.0):
+                raise ValueError("Every sample must have a finite positive density integral.")
+
     @staticmethod
     def _validate_block_coverage(
         blocks: Sequence[SamplingBlock],
@@ -540,22 +579,20 @@ class SpectraEnsemble:
         Return the ensemble PDOS table.
 
         Rows correspond to sample numbers and columns correspond to energy-grid
-        values in eV. The DataFrame is created only on first access.
+        values in eV. Each access returns an independent snapshot; edits do not
+        change the sampled ensemble.
 
         Returns
         -------
         pandas.DataFrame
             Ensemble density matrix using samples as rows and energies as columns.
         """
-        if self._pdos_cache is None:
-            sample_index = pd.Index(range(self.n_samples), name="Sample_Index")
-            self._pdos_cache = pd.DataFrame(
-                self._density_matrix,
-                index=sample_index,
-                columns=pd.Index(self._energy_grid, name="Energy_eV"),
-                copy=False,
-            )
-        return self._pdos_cache
+        return pd.DataFrame(
+            self._density_matrix,
+            index=pd.Index(range(self.n_samples), name="Sample_Index"),
+            columns=pd.Index(self._energy_grid.copy(), name="Energy_eV"),
+            copy=True,
+        )
 
     @property
     def sample_info(self) -> pd.DataFrame:
@@ -715,6 +752,8 @@ class SpectraEnsemble:
         IndexError
             If the index is outside the ensemble.
         """
+        if isinstance(index, (bool, np.bool_)) or not isinstance(index, (int, np.integer)):
+            raise TypeError("SpectraEnsemble indices must be integers.")
         normalized_index = int(index)
         if normalized_index < 0:
             normalized_index += self.n_samples
@@ -800,10 +839,7 @@ class SpectraEnsemble:
             indices = range(*index.indices(self.n_samples))
             return [self.sample(i) for i in indices]
 
-        if isinstance(index, (int, np.integer)):
-            return self.sample(int(index))
-
-        raise TypeError("SpectraEnsemble indices must be integers or slices.")
+        return self.sample(index)
 
     def __repr__(self) -> str:
         """Return a compact developer-facing ensemble summary.

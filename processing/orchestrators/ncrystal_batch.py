@@ -137,19 +137,28 @@ class NcrystalBatchOrchestrator:
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        results = run_parallel(
-            partial(self._generate_tape_from_template, batch_id=uuid4().hex),
-            self._template_generation_calls(
-                ensemble=ensemble,
-                output_dir=out_dir,
-                base_ncmat_file=base_ncmat_file,
-                temperature=temperature,
-                atom_label=atom_label,
-                elastic_mode=elastic_mode,
-                include_reference=include_reference,
-            ),
-            n_jobs=self.n_jobs, **self._dispatch_limits,
-        )
+        batch_id = uuid4().hex
+        try:
+            results = run_parallel(
+                partial(self._generate_tape_from_template, batch_id=batch_id),
+                self._template_generation_calls(
+                    ensemble=ensemble,
+                    output_dir=out_dir,
+                    base_ncmat_file=base_ncmat_file,
+                    temperature=temperature,
+                    atom_label=atom_label,
+                    elastic_mode=elastic_mode,
+                    include_reference=include_reference,
+                ),
+                n_jobs=self.n_jobs, **self._dispatch_limits,
+            )
+        finally:
+            # Serial runs execute on the calling thread. Release that batch's
+            # prepared template even when dispatch or validation fails. Other
+            # worker processes retain at most one entry, replaced next batch.
+            cached = getattr(_solid_template_cache, "entry", None)
+            if cached is not None and cached[0][0] == batch_id:
+                del _solid_template_cache.entry
 
         self._raise_invalid_solid_batch(results, ensemble, include_reference)
 
@@ -469,31 +478,34 @@ class NcrystalBatchOrchestrator:
         """
         processor = None
         filepath = None
+        generated = False
         try:
+            if Path(output_path).exists() or Path(output_path).is_symlink():
+                raise FileExistsError(f"ENDF destination already exists: {output_path}")
             processor = _solid_template_processor(base_ncmat_file, temperature, batch_id)
             filepath, target_lbl, _, _ = processor.prepare_sample_material(
                 sample_index=sample_index,
                 spectrum=spectrum,
                 atom_label=atom_label,
             )
-            processor.generate_sab_tape(
+            verified = processor.generate_sab_tape(
                 ncmat_filepath=filepath,
                 temperature=temperature,
                 material_name=f"tara_{sample_id}",
                 output_endf_path=output_path,
                 elastic_mode=elastic_mode,
                 expected_atom_label=target_lbl,
+                return_validated_path=True,
             )
-            # A new validator per worker avoids sharing parser state.
-            validator = EndfValidator()
-            validator.retain_metadata = True
-            if not validator.validate_sab_tape(file_path=output_path):
-                raise ValueError(f"Generated ENDF is missing valid MF7/MT4: {output_path}")
-            verified = getattr(validator, "validated_path", None)
-            return sample_id, verified if isinstance(verified, ValidatedTslPath) else output_path, None
+            generated = True
+            if not isinstance(verified, ValidatedTslPath) or verified != output_path:
+                raise ValueError(f"Missing validated component path: {output_path}")
+            return sample_id, verified, None
         except Exception as exc:
-            # Do not leave a stale/partial tape masquerading as a valid result.
-            Path(output_path).unlink(missing_ok=True)
+            # The processor cleans up its own failed conversion. Only remove
+            # a newly generated tape if its validation result is missing.
+            if generated:
+                Path(output_path).unlink(missing_ok=True)
             return sample_id, None, f"{type(exc).__name__}: {exc}"
         finally:
             if filepath is not None:
@@ -581,19 +593,19 @@ class NcrystalBatchOrchestrator:
             # 3. Execute the ncmat2endf processor
             material_name = f"{config.get('material_prefix', 'Material')}-{sample_id}"
 
-            processor.generate_sab_tape(
+            verified = processor.generate_sab_tape(
                 ncmat_filepath=tmp_ncmat_path,
                 temperature=config['temperature'],
                 material_name=material_name,
                 elastic_mode=config.get('elastic_mode', 'mixed'),
-                output_endf_path=out_path
+                output_endf_path=out_path,
+                return_validated_path=True,
             )
 
-            # 4. Validate the resulting ENDF tape for MF7 compliance
-            if self.validator.validate_sab_tape(out_path):
-                return sample_id, out_path
-            else:
-                logger.error(f"Sample {sample_id} failed ENDF MF7 validation.")
+            # The processor has already strictly validated the selected tape.
+            if isinstance(verified, ValidatedTslPath) and verified == out_path:
+                return sample_id, verified
+            logger.error(f"Sample {sample_id} missing validated component path.")
 
         except Exception as e:
             logger.error(f"Sample {sample_id} NCrystal execution failed: {str(e)}")

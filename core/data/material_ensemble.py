@@ -122,7 +122,7 @@ class MaterialEnsemble:
         IndexError
             If the index is negative or outside the ensemble.
         """
-        if not isinstance(index, (int, np.integer)):
+        if isinstance(index, (bool, np.bool_)) or not isinstance(index, (int, np.integer)):
             raise TypeError("Material sample indices must be integers.")
         if index < 0 or index >= len(self):
             raise IndexError("Material sample index out of range.")

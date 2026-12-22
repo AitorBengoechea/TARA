@@ -140,7 +140,7 @@ def _endf_sections(mat=31, lthr=0):
     dict
         ENDF sections keyed by MF and then MT.
     """
-    sections = {7: {4: {"MAT": mat, "B": {6: 1}, "NS": 0}}}
+    sections = {7: {4: {"MAT": mat, "B": {6: 1}, "NS": 0, "ZA": 6012}}}
     if lthr:
         sections[7][2] = {"LTHR": lthr}
     return sections

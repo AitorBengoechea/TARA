@@ -158,7 +158,23 @@ structure and required sections, not the physical accuracy of a scattering law.
 ## ACE handoff
 
 `AceGenerationConfig.from_endf` derives shared ACE settings from the base
-neutron evaluation and the sample MF7 files. `UniversalAcePipeline.run`
+neutron evaluation and the sample MF7 files. For natural H/C single-species
+tapes it checks MF1/MF7 elemental identity and requires the ground-state
+incident-neutron evaluation for H-1/C-12 respectively. This is the explicit
+dominant-isotope approximation for selected native H/C and graphite, not
+an arbitrary same-element or AWR-based pairing. Isotope-specific H/C
+legacy tapes require their own isotope ZA. Pass
+`expected_component="H"` or `expected_component="C"` to additionally require
+the native selected elemental identity, NS=0, NATOM=1 and consistent
+principal mass ratio. The same factory can be used before THERMR-only
+processing. Selection of one thermal component does not represent the
+complete compound; companion evaluations and elastic allocation are not
+qualified by this check. Other legacy and explicitly configured
+additional-scatterer models retain their prior policy. The low-level raw
+deck and manually constructed configuration interfaces do not infer pairing.
+Input files must remain unchanged after inference and during processing.
+
+`UniversalAcePipeline.run`
 then consumes the sample-to-path mapping for execution. Select
 `save_njoy_input=True` to write the shared deck to `output_dir/njoy_ace.inp`.
 To replay it, use a separate working directory with the base evaluation staged
@@ -207,3 +223,21 @@ remain unchanged for the duration of a batch. A shared preprocessing failure
 raises before dispatch; per-sample ACE failures retain the existing handling.
 Use the opt-in only after validating the exact NJOY runtime and inputs;
 the native binary comparison evidence applies to NJOY 2016.79.
+
+
+### Native elastic selection and scratch lifecycle
+
+For solid ENDF exports, TARA resolves an unavailable mixed elastic mode before
+calling the native converter. In NCrystal 4.4.6, the no-Bragg mixed fallback
+uses the total bound XS in the incoherent approximation; `scaled` retains that
+result where supported. TARA preserves genuine mixed mode and explicit user
+modes. If neither supported alternative preserves the requested physics, the
+export fails with an explicit mode-selection error. Validated output paths
+record requested and effective modes. Native warnings about missing physical
+components unrelated to mixed-mode correction are not suppressed.
+
+NJOY run directories are uniquely allocated and scoped to execution. On an
+interrupted communication the child is killed (if still running) and reaped
+before scratch cleanup. The serial NCrystal batch releases its prepared
+template after dispatch; persistent workers retain at most one batch-tagged
+entry and replace it on the next batch.

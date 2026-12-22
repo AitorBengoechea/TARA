@@ -394,3 +394,11 @@ identity. Preparation-only, LEAPR-only, single-evaluation, custom-adapter and
 default calls keep the existing behavior. The native transcript of an
 individual cached evaluation covers its sample-specific tail rather than
 repeating the shared preprocessing listing.
+
+
+For explicitly positive-origin thermodynamic inputs, the existing quadratic
+Debye continuation is anchored at the first tabulated density. This is a
+low-energy model assumption, not a reconstruction of measured missing data.
+The tabulated input scale and 2,000 interior continuation points are retained.
+The common-grid aggregation shortcut remains restricted to exact native
+float64 grids; mismatches use the established interpolation path.
