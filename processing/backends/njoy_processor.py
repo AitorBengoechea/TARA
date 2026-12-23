@@ -5,7 +5,7 @@ Provides both transient context-managed execution for in-memory consumers and
 persistent tape extraction for production workflows.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -13,7 +13,6 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Iterator, Mapping, Optional
-import uuid
 
 from endf_parserpy import EndfParserPy
 
@@ -349,21 +348,12 @@ class NjoyProcessor:
             Transient execution and its sandbox.
         """
         # NJOY uses fixed tape names, so give each execution its own directory.
-        run_id = uuid.uuid4().hex[:8]
-        run_dir = self.temp_dir / f"njoy_{run_id}"
-        run_dir.mkdir(parents=True, exist_ok=True)
-
-        try:
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="njoy_", dir=self.temp_dir) as directory:
+            run_dir = Path(directory)
             self._stage_input_tapes(run_dir, input_tapes)
-
             stdout_text = self._run_deck(run_dir, deck)
-
-            yield NjoyExecution(
-                run_dir=run_dir,
-                stdout_text=stdout_text,
-            )
-        finally:
-            shutil.rmtree(str(run_dir), ignore_errors=True)
+            yield NjoyExecution(run_dir=run_dir, stdout_text=stdout_text)
 
     def _run_deck(self, run_dir, deck):
         """Send the deck to NJOY and validate its process result.
@@ -388,7 +378,22 @@ class NjoyProcessor:
             cwd=str(run_dir),
             text=True,
         )
-        stdout_text, _ = process.communicate(input=deck)
+        try:
+            stdout_text, _ = process.communicate(input=deck)
+        except BaseException:
+            # Interruptions and communication failures must not leave NJOY
+            # running against a sandbox that execute() is about to remove.
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            raise
+        finally:
+            # Popen is intentionally not used as a context manager here: NJOY
+            # has been reaped (including on failure) before closing its pipes.
+            for pipe in (process.stdin, process.stdout):
+                if pipe is not None:
+                    with suppress(OSError):
+                        pipe.close()
         stdout_text = stdout_text or ""
 
         # Some NJOY errors appear only in the transcript.

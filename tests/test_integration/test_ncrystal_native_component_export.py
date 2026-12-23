@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from pathlib import Path
+import warnings
 
 import NCrystal as NC
 from NCrystal import ncmat2endf
@@ -34,12 +35,12 @@ def _composition(info):
     }
 
 
-def _direct_outputs(source, directory, material_name, expected):
+def _direct_outputs(source, directory, material_name, expected, *, elastic_mode="mixed"):
     """Independent native call, retaining its original per-element outputs."""
     directory.mkdir()
     summary = ncmat2endf.ncmat2endf(
         ncmat_cfg=_cfg(source), material_name=material_name,
-        elastic_mode="mixed", force=True, outdir=str(directory), verbosity=0,
+        elastic_mode=elastic_mode, force=True, outdir=str(directory), verbosity=0,
     )
     assert len(summary["files"]) == len(expected)
     files = {item["component"]: directory / item["file"] for item in summary["files"]}
@@ -48,10 +49,13 @@ def _direct_outputs(source, directory, material_name, expected):
 
 
 def _assert_selected(processor, source, material_name, expected, label, za, output):
-    result = processor.generate_sab_tape(
-        str(source), TEMPERATURE, material_name, str(output),
-        expected_atom_label=label, return_validated_path=True,
-    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = processor.generate_sab_tape(
+            str(source), TEMPERATURE, material_name, str(output),
+            expected_atom_label=label, return_validated_path=True,
+        )
+    assert not any("Mixed elastic mode" in str(w.message) for w in caught)
     assert isinstance(result, ValidatedTslPath)
     assert result == str(output)
     # No tolerance or alternate scientific model: the selected tape is the
@@ -75,7 +79,7 @@ def _assert_selected(processor, source, material_name, expected, label, za, outp
 @pytest.fixture(scope="module")
 def pe_reference_outputs(tmp_path_factory):
     directory = tmp_path_factory.mktemp("pe_reference") / "direct"
-    return _direct_outputs(PE, directory, "reference", {"C", "H"})
+    return _direct_outputs(PE, directory, "reference", {"C", "H"}, elastic_mode="scaled")
 
 
 @pytest.mark.integration
@@ -123,6 +127,7 @@ def test_pe_native_reference_and_selected_perturbation(tmp_path, label, za, pe_r
         )
         expected = _direct_outputs(
             temporary, tmp_path / "direct_perturbed", "perturbed", {"C", "H"},
+            elastic_mode="scaled",
         )
         perturbed_digest = _assert_selected(
             processor, temporary, "perturbed", expected[label], label, za,
@@ -150,3 +155,17 @@ def test_graphite_legacy_and_explicit_component_match_native_tape(tmp_path):
         processor, GRAPHITE, "graphite", expected["C"], "C", 6000,
         tmp_path / "explicit.endf",
     )
+
+@pytest.mark.integration
+def test_pe_mixed_fallback_preserves_native_mf7(tmp_path, pe_reference_outputs):
+    """Compare old mixed fallback to explicit scaled on intact amorphous PE."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        original = _direct_outputs(PE, tmp_path / "mixed", "reference", {"C", "H"})
+    assert any("Mixed elastic mode" in str(w.message) for w in caught)
+    for label in ("C", "H"):
+        def mf7(path):
+            return [line for line in path.read_bytes().splitlines()
+                    if line[70:72] == b" 7"]
+
+        assert mf7(original[label]) == mf7(pe_reference_outputs[label])

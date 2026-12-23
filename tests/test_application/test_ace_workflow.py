@@ -132,6 +132,12 @@ def test_njoy_end_to_end_handoff_and_provenance(monkeypatch, tmp_path, fake_pipe
     assert metadata['settings']['sampling']['grid_partition_method'] == 'automatic'
     assert metadata['settings']['sampling']['automatic_partition_prominence_pct'] == 1.0
     assert metadata['resolved_input_paths']['base_endf_file'] == str(tmp_path / 'base.endf')
+    import hashlib
+    assert metadata['input_sha256']['base_endf_file'] == hashlib.sha256(b'test endf').hexdigest()
+    assert metadata['input_sha256']['leapr_file'] == hashlib.sha256(b'test leapr').hexdigest()
+    assert metadata['runtime']['python'] == sys.version
+    assert metadata['ace_sha256']['sample_000'] == hashlib.sha256(
+        Path(result['sample_000']).read_bytes()).hexdigest()
 
 
 def test_prepare_ensemble_passes_configured_prominence_to_core(monkeypatch, tmp_path):
@@ -361,3 +367,16 @@ def test_prepare_ensemble_maps_all_parameters_into_core(monkeypatch, tmp_path):
     assert captured['sampler']['amplitude_method'] == 'fast'
     assert captured['generate']['batch_size'] == 512
     assert captured['spectrum']['auto_normalize'] is True
+
+
+def test_changed_input_prevents_success_manifest(monkeypatch, tmp_path, fake_pipeline):
+    config = _config(tmp_path)
+
+    def generate_tapes(config, endf_dir, njoy):
+        config.path('material', 'base_endf_file').write_text('changed neutron input')
+        return {f'sample_{i:03d}': f'/tmp/{i}.endf' for i in range(4)}, Ensemble()
+
+    monkeypatch.setattr(ace_workflow, '_process_njoy', generate_tapes)
+    with pytest.raises(RuntimeError, match="inputs changed"):
+        ace_workflow.run_ace_workflow(config)
+    assert not (config.path('output', 'directory') / 'run_manifest.json').exists()

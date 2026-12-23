@@ -223,3 +223,21 @@ remain unchanged for the duration of a batch. A shared preprocessing failure
 raises before dispatch; per-sample ACE failures retain the existing handling.
 Use the opt-in only after validating the exact NJOY runtime and inputs;
 the native binary comparison evidence applies to NJOY 2016.79.
+
+
+### Native elastic selection and scratch lifecycle
+
+For solid ENDF exports, TARA resolves an unavailable mixed elastic mode before
+calling the native converter. In NCrystal 4.4.6, the no-Bragg mixed fallback
+uses the total bound XS in the incoherent approximation; `scaled` retains that
+result where supported. TARA preserves genuine mixed mode and explicit user
+modes. If neither supported alternative preserves the requested physics, the
+export fails with an explicit mode-selection error. Validated output paths
+record requested and effective modes. Native warnings about missing physical
+components unrelated to mixed-mode correction are not suppressed.
+
+NJOY run directories are uniquely allocated and scoped to execution. On an
+interrupted communication the child is killed (if still running) and reaped
+before scratch cleanup. The serial NCrystal batch releases its prepared
+template after dispatch; persistent workers retain at most one batch-tagged
+entry and replace it on the next batch.

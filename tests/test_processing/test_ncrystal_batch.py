@@ -85,7 +85,26 @@ def test_solid_batch_prepares_template_once_per_batch(tmp_path):
             assert processor.prepare_sample_material.call_count == 3 * batch_count
             processor.create_analysis_state.assert_not_called()
             assert processor.cleanup_analysis_file.call_count == 3 * batch_count
+            assert not hasattr(ncrystal_batch._solid_template_cache, "entry")
 
+
+
+def test_serial_template_cache_is_released_after_dispatch_failure(tmp_path):
+    template = tmp_path / "graphite.ncmat"
+    template.write_text("NCMAT", encoding="utf-8")
+    batch = NcrystalBatchOrchestrator(n_jobs=1)
+
+    def interrupted(worker, calls, **kwargs):
+        # Simulate one cached template followed by a dispatch exception.
+        batch_id = worker.keywords["batch_id"]
+        ncrystal_batch._solid_template_cache.entry = ((batch_id, str(template), 293.6), object())
+        raise RuntimeError("interrupted dispatch")
+
+    with patch.object(ncrystal_batch, "run_parallel", side_effect=interrupted):
+        with pytest.raises(RuntimeError, match="interrupted dispatch"):
+            batch.generate_ensemble_sab_tapes(DummyEnsemble(2), str(tmp_path / "endf"),
+                                              str(template), 293.6, "C")
+    assert not hasattr(ncrystal_batch._solid_template_cache, "entry")
 
 
 @pytest.mark.parametrize("include_reference", [True, False])

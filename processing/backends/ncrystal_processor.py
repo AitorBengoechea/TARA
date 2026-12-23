@@ -41,6 +41,60 @@ from processing.validators.endf_validator import EndfValidator, ValidatedTslPath
 MIN_NCRYSTAL_VDOS_ENERGY_EV = 1.0e-5
 
 
+def _resolve_solid_elastic_mode(ncmat_cfg: str, requested: str, *, analysis_only=False) -> str:
+    """Resolve an impossible mixed mode before native ENDF conversion.
+
+    NCrystal 4.4.6 represents a no-Bragg mixed export using the incoherent
+    approximation with the *total* bound elastic cross section. Its scaled
+    mode gives the same approximation; greater drops the coherent XS.
+    Retain explicitly requested non-mixed modes and genuine mixed exports.
+    Legacy Analyzer initialization consumes only AWR and effective temperature
+    from NuclearData; the actual scatter handles are loaded independently.
+    There, a principal-mode placeholder also avoids an impossible elastic
+    approximation without altering the evaluated scattering observables.
+    """
+    if requested != "mixed":
+        return requested
+
+    from NCrystal.misc import detect_scattering_components
+
+    info = NC.createInfo(ncmat_cfg)
+    components = detect_scattering_components(ncmat_cfg)
+    bragg = ("coh_elas" in components and info.hasAtomInfo()
+             and info.hasHKLInfo() and info.nHKL() > 0)
+    incoherent = "incoh_elas" in components
+    if bragg and incoherent:
+        return requested
+    if not bragg and not incoherent:
+        # No elastic section will be generated in either mode.
+        return "greater"
+
+    composition = info.composition
+    if not bragg:
+        # In a compound, NCrystal's scaled mode can itself switch to greater
+        # when this threshold is reached. Refuse an unproven approximation
+        # rather than silently dropping the total bound cross section.
+        if len(composition) > 1 and min(
+            fraction / (1.0 - fraction) * atom.incoherentXS()
+            for fraction, atom in composition
+        ) < 1e-6:
+            if analysis_only:
+                return "greater"
+            raise ValueError(
+                "Mixed elastic mode is unavailable and scaled would discard "
+                "coherent cross section for this compound; choose an explicit mode."
+            )
+        return "scaled"
+    if all(atom.incoherentXS() <= atom.coherentXS() for _, atom in composition):
+        return "greater"
+    if analysis_only:
+        return "greater"
+    raise ValueError(
+        "Mixed elastic mode is unavailable without incoherent data; "
+        "choose an explicit elastic mode."
+    )
+
+
 def select_solid_endf_component(
     summary: dict,
     output_dir: Path,
@@ -887,7 +941,7 @@ class NcrystalProcessor:
                 nuc_data = NuclearData(
                     ncmat_cfg=reading,
                     temperatures=(self.temperature,),
-                    elastic_mode="mixed",
+                    elastic_mode=_resolve_solid_elastic_mode(reading, "mixed", analysis_only=True),
                     requested_emax=5.0,
                     verbosity=0,
                 )
@@ -1187,10 +1241,11 @@ class NcrystalProcessor:
                     raise ValueError(f"Unsafe ENDF material name: {material_name!r}")
                 # Delegate thermal-scattering ENDF production to the supported NCrystal
                 # conversion interface.
+                effective_mode = _resolve_solid_elastic_mode(ncmat_cfg, elastic_mode)
                 summary = ncmat2endf.ncmat2endf(
                     ncmat_cfg=ncmat_cfg,
                     material_name=material_name,
-                    elastic_mode=elastic_mode,
+                    elastic_mode=effective_mode,
                     force=True,
                     outdir=tmp_dir,
                     verbosity=0,
@@ -1214,6 +1269,8 @@ class NcrystalProcessor:
                 verified = None
                 if return_validated_path:
                     verified = validator.validated_path or ValidatedTslPath(str(target_path))
+                    verified.requested_elastic_mode = elastic_mode
+                    verified.effective_elastic_mode = effective_mode
                 succeeded = True
                 return verified
             except Exception as exc:

@@ -47,6 +47,7 @@ def test_native_initialization_requirements(tmp_path, monkeypatch, mode):
     monkeypatch.setattr(NC, "load", load)
     monkeypatch.setattr(NC.LoadedMaterial, "fromExistingObjects", existing)
     monkeypatch.setattr(backend, "NuclearData", nuclear)
+    monkeypatch.setattr(backend, "_resolve_solid_elastic_mode", Mock(return_value="mixed"))
     source = Mock()
     source.return_value.load.side_effect = lambda *a, **kw: SimpleNamespace(scatter=object())
     monkeypatch.setattr(NCrystal.misc, "MaterialSource", source)
@@ -106,6 +107,7 @@ def test_legacy_fallback_and_cleanup(tmp_path, monkeypatch, reason):
     monkeypatch.setattr(NC, "load", Mock(return_value=object()))
     nuclear = Mock(side_effect=ValueError("legacy validation failed"))
     monkeypatch.setattr(backend, "NuclearData", nuclear)
+    monkeypatch.setattr(backend, "_resolve_solid_elastic_mode", Mock(return_value="mixed"))
     if reason == "native_failure":
         with pytest.raises(RuntimeError, match="native info failed"):
             processor.create_analysis_state(0, spectrum, "C", analysis_options=SolidAnalysisOptions())

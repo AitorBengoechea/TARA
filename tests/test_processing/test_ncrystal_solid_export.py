@@ -58,6 +58,10 @@ class TestSolidComponentExport(TestCase):
             "processing.backends.ncrystal_processor.NC.createInfo",
             side_effect=lambda cfg: SimpleNamespace(composition=self.composition),
         ))
+        self.enterContext(patch(
+            "processing.backends.ncrystal_processor._resolve_solid_elastic_mode",
+            return_value="mixed",
+        ))
         self.parser = Mock()
         self.parser.parsefile.side_effect = parsefile
         self.enterContext(patch(
@@ -75,6 +79,14 @@ class TestSolidComponentExport(TestCase):
             self.generate(label)
         self.assertFalse(self.output.exists())
         self.assertFalse(self.scratch.exists())
+
+    def test_effective_mode_is_forwarded_and_recorded(self):
+        with patch("processing.backends.ncrystal_processor._resolve_solid_elastic_mode",
+                   return_value="scaled"):
+            result = self.generate("C", receipt=True)
+        self.assertEqual(self.converter.call_args.kwargs["elastic_mode"], "scaled")
+        self.assertEqual(result.requested_elastic_mode, "mixed")
+        self.assertEqual(result.effective_elastic_mode, "scaled")
 
     def test_selects_both_components_in_both_summary_orders(self):
         for reverse in (False, True):
@@ -249,17 +261,19 @@ class TestSolidComponentExport(TestCase):
         self.assertFalse(validator.validate_sab_tape(str(self.output), expected_za=1000))
 
 
+@patch("processing.backends.ncrystal_processor._resolve_solid_elastic_mode", return_value="mixed")
 @patch("processing.backends.ncrystal_processor.ncmat2endf.ncmat2endf")
-def test_legacy_mocked_converter_error_translation(mock_converter, tmp_path):
+def test_legacy_mocked_converter_error_translation(mock_converter, mock_resolver, tmp_path):
     """Exceptions originating in the converter retain V1 RuntimeError form."""
     mock_converter.side_effect = ValueError("Simulated NCrystal physics error")
-    with pytest.raises(RuntimeError, match="NCrystal ENDF generation failed"):
+    with pytest.raises(RuntimeError, match="NCrystal ENDF generation failed: Simulated NCrystal physics error"):
         NcrystalProcessor().generate_sab_tape(
             ncmat_filepath="dummy.ncmat",
             material_name="dummy_mat",
             temperature=296.0,
             output_endf_path=str(tmp_path / "out.endf"),
         )
+    mock_resolver.assert_called_once()
     mock_converter.assert_called_once()
 
 
@@ -291,3 +305,42 @@ def test_solid_converter_refuses_liquid_plugin_fixture(tmp_path):
     with pytest.raises(UnsupportedLiquidAceExport):
         NcrystalProcessor().generate_sab_tape(str(source), 295, "bad", str(tmp_path / "bad.endf"))
     assert not (tmp_path / "bad.endf").exists()
+
+@pytest.mark.parametrize("bragg,incoherent,expected", [
+    (True, True, "mixed"), (False, True, "scaled"),
+    (True, False, "greater"), (False, False, "greater"),
+])
+def test_resolve_mixed_elastic_modes(bragg, incoherent, expected):
+    from processing.backends.ncrystal_processor import _resolve_solid_elastic_mode
+
+    atom = SimpleNamespace(incoherentXS=lambda: .01, coherentXS=lambda: 5.)
+    info = SimpleNamespace(
+        composition=[(1., atom)], hasAtomInfo=lambda: bragg,
+        hasHKLInfo=lambda: bragg, nHKL=lambda: 1 if bragg else 0,
+    )
+    components = (["coh_elas"] if bragg else []) + (["incoh_elas"] if incoherent else [])
+    with patch("processing.backends.ncrystal_processor.NC.createInfo", return_value=info), \
+         patch("NCrystal.misc.detect_scattering_components",
+               return_value=components):
+        assert _resolve_solid_elastic_mode("material.ncmat;temp=300K", "mixed") == expected
+
+
+def test_resolve_disallows_unsafe_scaled_compound_fallback():
+    from processing.backends.ncrystal_processor import _resolve_solid_elastic_mode
+
+    atom = SimpleNamespace(incoherentXS=lambda: 0., coherentXS=lambda: 5.)
+    info = SimpleNamespace(composition=[(.5, atom), (.5, atom)],
+                           hasAtomInfo=lambda: False)
+    with patch("processing.backends.ncrystal_processor.NC.createInfo", return_value=info), \
+         patch("NCrystal.misc.detect_scattering_components",
+               return_value=["incoh_elas"]):
+        with pytest.raises(ValueError, match="would discard"):
+            _resolve_solid_elastic_mode("material.ncmat;temp=300K", "mixed")
+
+
+@pytest.mark.parametrize("mode", ["scaled", "greater"])
+def test_explicit_mode_does_not_trigger_extra_native_loading(mode):
+    from processing.backends.ncrystal_processor import _resolve_solid_elastic_mode
+    with patch("processing.backends.ncrystal_processor.NC.createInfo") as info:
+        assert _resolve_solid_elastic_mode("material.ncmat", mode) == mode
+        info.assert_not_called()

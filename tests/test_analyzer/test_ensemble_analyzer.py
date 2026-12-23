@@ -391,3 +391,15 @@ def test_worker_discards_differential_before_returning():
     assert compact.integ is result.integ
     assert result.diff.sab is not None
     assert runner.cleaned_indices == [0]
+
+def test_late_common_grid_mismatch_falls_back_without_changing_order():
+    """The accepted fast path must not alter a late-mismatch collection."""
+    grid = np.array([.03, .02, .01])
+    series = [(i, pd.Series(np.array([1., 2., 3.]) * (i + 1), index=grid))
+              for i in [3, 5, 1, 7]]
+    series.append((2, pd.Series([4., 6.], index=[.01, .04])))
+    assert EnsembleAnalyzer._try_stack_common_grid(series) is None
+    pd.testing.assert_frame_equal(
+        EnsembleAnalyzer._align_series_collection(series),
+        _legacy_alignment(series), check_exact=True,
+    )

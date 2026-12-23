@@ -152,3 +152,14 @@ mode uses the historical scalar kernels and preserves original areas.
 `PhononSpectra.from_standardized()` restores the reference before replay.
 See the [reconstruction guide](../docs/sections/07_spectrum-reconstruction.md)
 for input layouts, examples and persistence requirements.
+
+
+### Ensemble storage ownership
+
+A publicly constructed `SpectraEnsemble` owns its input matrix and rejects
+nonfinite or negative densities, invalid support lengths, nonzero right-side
+padding and nonpositive/nonfinite physical row integrals. The internal sampler
+transfers its own matrix without a second full allocation. The `pdos` property
+returns an independent DataFrame snapshot, not mutable ensemble storage.
+Reuse a local snapshot when displaying the entire matrix repeatedly. Positional
+sample selectors accept Python/NumPy integers (not Boolean values).

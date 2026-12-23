@@ -137,19 +137,28 @@ class NcrystalBatchOrchestrator:
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        results = run_parallel(
-            partial(self._generate_tape_from_template, batch_id=uuid4().hex),
-            self._template_generation_calls(
-                ensemble=ensemble,
-                output_dir=out_dir,
-                base_ncmat_file=base_ncmat_file,
-                temperature=temperature,
-                atom_label=atom_label,
-                elastic_mode=elastic_mode,
-                include_reference=include_reference,
-            ),
-            n_jobs=self.n_jobs, **self._dispatch_limits,
-        )
+        batch_id = uuid4().hex
+        try:
+            results = run_parallel(
+                partial(self._generate_tape_from_template, batch_id=batch_id),
+                self._template_generation_calls(
+                    ensemble=ensemble,
+                    output_dir=out_dir,
+                    base_ncmat_file=base_ncmat_file,
+                    temperature=temperature,
+                    atom_label=atom_label,
+                    elastic_mode=elastic_mode,
+                    include_reference=include_reference,
+                ),
+                n_jobs=self.n_jobs, **self._dispatch_limits,
+            )
+        finally:
+            # Serial runs execute on the calling thread. Release that batch's
+            # prepared template even when dispatch or validation fails. Other
+            # worker processes retain at most one entry, replaced next batch.
+            cached = getattr(_solid_template_cache, "entry", None)
+            if cached is not None and cached[0][0] == batch_id:
+                del _solid_template_cache.entry
 
         self._raise_invalid_solid_batch(results, ensemble, include_reference)
 

@@ -97,6 +97,7 @@ def test_ncrystal_processor_create_and_cleanup_analysis_state(tmp_path):
     with patch("processing.backends.ncrystal_processor.NC.NCMATComposer.from_cfgstr", return_value=base_composer), \
          patch("processing.backends.ncrystal_processor.NC.clearCaches"), \
          patch("processing.backends.ncrystal_processor.NC.load", return_value=object()), \
+         patch("processing.backends.ncrystal_processor._resolve_solid_elastic_mode", return_value="mixed"), \
          patch("processing.backends.ncrystal_processor.NuclearData", return_value=nuclear_data):
         processor = NcrystalProcessor(
             base_ncmat_file="base.ncmat",
@@ -216,6 +217,7 @@ def test_ncrystal_processor_persistent_sab_generation(
         material_name="dummy_mat",
         temperature=296.0,
         output_endf_path=str(out_file),
+        elastic_mode="greater",
     )
 
     assert result is None
@@ -237,6 +239,7 @@ def test_ncrystal_processor_persistent_failure_translation(mock_ncmat2endf, tmp_
             material_name="dummy_mat",
             temperature=296.0,
             output_endf_path=str(tmp_path / "out.endf"),
+            elastic_mode="greater",
         )
 
 
@@ -252,6 +255,7 @@ def test_analysis_component_loading_uses_processing_and_cleans_up_on_failure(tmp
 
     with patch("processing.backends.ncrystal_processor.NC.clearCaches"), \
          patch("processing.backends.ncrystal_processor.NC.load"), \
+         patch("processing.backends.ncrystal_processor._resolve_solid_elastic_mode", return_value="mixed"), \
          patch("processing.backends.ncrystal_processor.NuclearData", return_value=nuclear_data), \
          patch("processing.backends.ncrystal_processor.NC.misc.MaterialSource") as material_source:
         loader = material_source.return_value.load
@@ -317,6 +321,7 @@ def test_transient_isolation_is_applied_after_injection(tmp_path, monkeypatch):
     nuc = SimpleNamespace(elements={'H': SimpleNamespace(_awr=1.0)})
     with patch('processing.backends.ncrystal_processor.NC.load', side_effect=fake_load), \
          patch('processing.backends.ncrystal_processor.NC.clearCaches'), \
+         patch('processing.backends.ncrystal_processor._resolve_solid_elastic_mode', return_value='mixed'), \
          patch('processing.backends.ncrystal_processor.NuclearData', return_value=nuc):
         state = processor.create_analysis_state(10, _spectrum())
     assert state.target_lbl == 'H'
@@ -333,6 +338,7 @@ def test_default_full_material_file_is_unchanged(tmp_path, monkeypatch):
     nuc = SimpleNamespace(elements={'H': SimpleNamespace(_awr=1.0)})
     with patch('processing.backends.ncrystal_processor.NC.load', return_value=object()), \
          patch('processing.backends.ncrystal_processor.NC.clearCaches'), \
+         patch('processing.backends.ncrystal_processor._resolve_solid_elastic_mode', return_value='mixed'), \
          patch('processing.backends.ncrystal_processor.NuclearData', return_value=nuc):
         state = processor.create_analysis_state(11, _spectrum())
     assert Path(state.filepath).read_text() == original.read_text()

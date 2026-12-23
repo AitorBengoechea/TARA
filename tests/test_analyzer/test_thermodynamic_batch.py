@@ -204,3 +204,18 @@ def test_invalid_thermodynamic_batch_inputs(argument, bad_value):
     options[argument] = bad_value
     with pytest.raises(ValueError, match=argument if bad_value != ["unknown"] else "property"):
         thermo.calculate_thermodynamic_batch(**options)
+
+def test_debye_tail_has_quadratic_shape_and_expected_area():
+    """Test the physical continuation independently of the scalar implementation."""
+    first = .004
+    grid = np.array([first, .012, .04])
+    pdos = np.array([2., 4., 1.])
+    extended, energy = thermo._with_debye_tail(pdos, grid)
+    number_added = energy.size - grid.size
+    np.testing.assert_array_equal(energy[number_added:], grid)
+    np.testing.assert_array_equal(extended[number_added:], pdos)
+    assert energy[0] == extended[0] == 0.
+    np.testing.assert_allclose(extended[:number_added],
+                               2. * (energy[:number_added] / first) ** 2)
+    area = np.trapezoid(extended[:number_added + 1], energy[:number_added + 1])
+    assert area == pytest.approx(2. * first / 3., rel=2e-7)

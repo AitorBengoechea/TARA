@@ -221,3 +221,141 @@ def test_ordered_sample_still_validates_density(bad):
     ensemble._density_matrix[0, 1] = bad
     with pytest.raises(PhononSpectraError):
         ensemble[0]
+
+@pytest.mark.parametrize("index", [True, np.bool_(False), 1.0, 1.2, "1"])
+def test_sample_indices_reject_nonintegers(index):
+    ensemble = _ensemble()
+    for get in (ensemble.sample, ensemble.sample_generation, ensemble.__getitem__):
+        with pytest.raises(TypeError):
+            get(index)
+
+
+def test_numpy_integer_indices_and_negative_indices():
+    ensemble = _ensemble()
+    np.testing.assert_array_equal(ensemble[np.int64(-1)].density_values,
+                                  ensemble[2].density_values)
+
+
+def test_public_constructor_and_pdos_do_not_alias_sample_storage():
+    template = _ensemble()
+    grid = template.energy_grid
+    matrix = template.pdos.to_numpy(copy=True)
+    lengths = np.array([4, 5, 4])
+    ensemble = SpectraEnsemble(grid, matrix, template.generation, lengths,
+                               template.sampling_blocks)
+    expected = ensemble.pdos.copy()
+    matrix[:] = -1.
+    grid[:] = -1.
+    lengths[:] = 2
+    table = ensemble.pdos
+    table.iloc[0, 1] = -1.
+    table.columns = np.arange(table.shape[1])
+    pd.testing.assert_frame_equal(ensemble.pdos, expected)
+    assert len(ensemble[0].energy_grid) == 4
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -1.])
+def test_constructor_rejects_nonphysical_density(bad):
+    template = _ensemble()
+    matrix = template.pdos.to_numpy(copy=True)
+    matrix[0, 1] = bad
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        SpectraEnsemble(template.energy_grid, matrix, template.generation,
+                        [4, 5, 4], template.sampling_blocks)
+
+
+@pytest.mark.parametrize("lengths", [[4.5, 5, 4], [True, True, True]])
+def test_constructor_rejects_nonintegral_support(lengths):
+    template = _ensemble()
+    with pytest.raises(ValueError, match="integers"):
+        SpectraEnsemble(template.energy_grid, template.pdos.to_numpy(),
+                        template.generation, lengths, template.sampling_blocks)
+
+
+def test_constructor_rejects_nonzero_padding_and_zero_rows():
+    template = _ensemble()
+    matrix = template.pdos.to_numpy(copy=True)
+    matrix[0, -1] = 1.
+    with pytest.raises(ValueError, match="zero beyond"):
+        SpectraEnsemble(template.energy_grid, matrix, template.generation,
+                        [4, 5, 4], template.sampling_blocks)
+    matrix[0, :] = 0.
+    with pytest.raises(ValueError, match="positive density"):
+        SpectraEnsemble(template.energy_grid, matrix, template.generation,
+                        [4, 5, 4], template.sampling_blocks)
+
+
+def test_pdos_snapshots_do_not_share_numpy_storage():
+    template = _ensemble()
+    # The sampler can transfer a non-contiguous matrix with unused capacity.
+    storage = np.empty((3, 8))
+    matrix = storage[:, :5]
+    matrix[:] = template.pdos.to_numpy()
+    ensemble = SpectraEnsemble(template.energy_grid, matrix, template.generation,
+                               [4, 5, 4], template.sampling_blocks,
+                               _take_ownership=True)
+    first, second = ensemble.pdos, ensemble.pdos
+    pd.testing.assert_frame_equal(first, second, check_exact=True)
+    assert isinstance(first.index, pd.RangeIndex)
+    assert first.index.name == "Sample_Index"
+    assert first.columns.name == "Energy_eV"
+    values = first.to_numpy(copy=False)
+    energies = first.columns.to_numpy(copy=False)
+    assert not np.shares_memory(values, matrix)
+    assert not np.shares_memory(values, second.to_numpy(copy=False))
+    assert not np.shares_memory(energies, ensemble._energy_grid)
+    assert not np.shares_memory(energies, second.columns.to_numpy(copy=False))
+    # Even explicitly making a pandas read-only NumPy view writable must
+    # not let edits leak into the source ensemble or another snapshot.
+    values.setflags(write=True)
+    energies.setflags(write=True)
+    values[0, 1] = -1.0
+    energies[0] = -1.0
+    pd.testing.assert_frame_equal(ensemble.pdos, second, check_exact=True)
+    pd.testing.assert_frame_equal(second, template.pdos, check_exact=True)
+
+
+@pytest.mark.parametrize("layout", ["C", "F", "strided"])
+@pytest.mark.parametrize("shortened", [False, True])
+def test_chunked_validation_preserves_physical_rows(layout, shortened):
+    # More than one validation chunk; nonuniform widths and a positive origin.
+    grid = np.linspace(0.01, 0.2, 2220) ** 2
+    n_samples = 120
+    lengths = np.full(n_samples, grid.size, dtype=np.int64)
+    if shortened:
+        lengths[::2] = 2
+        lengths[1::4] = grid.size - 7
+    rows = np.ones((n_samples, grid.size), order="F" if layout == "F" else "C")
+    if layout == "strided":
+        rows = np.ones((n_samples, grid.size + 8))[:, :grid.size]
+    rows[np.arange(grid.size)[None, :] >= lengths[:, None]] = 0.0
+    before = rows.copy()
+    SpectraEnsemble._validate_sample_arrays(grid, rows, lengths, n_samples)
+    np.testing.assert_array_equal(rows, before)
+    # Detect a fault in the final chunk and in a padded column.
+    rows[-2, -1] = np.nan
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        SpectraEnsemble._validate_sample_arrays(grid, rows, lengths, n_samples)
+    rows[-2, -1] = before[-2, -1]
+    if shortened:
+        rows[-2, -1] = 1.0
+        with pytest.raises(ValueError, match="zero beyond"):
+            SpectraEnsemble._validate_sample_arrays(grid, rows, lengths, n_samples)
+
+
+def test_validation_excludes_overflowing_interval_into_padding():
+    grid = np.array([0.0, 1.0, 1e308])
+    rows = np.array([[1.0, 10.0, 0.0]])
+    # The last physical density is nonzero, but the huge padded interval
+    # does not enter the integral. The same interval is invalid if physical.
+    SpectraEnsemble._validate_sample_arrays(grid, rows, np.array([2]), 1)
+    with pytest.raises(ValueError, match="finite positive density integral"):
+        SpectraEnsemble._validate_sample_arrays(grid, rows, np.array([3]), 1)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf, -1.0])
+def test_validation_rejects_nonphysical_padding(bad):
+    grid = np.array([0.0, 0.01, 0.02])
+    rows = np.array([[1.0, 1.0, bad]])
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        SpectraEnsemble._validate_sample_arrays(grid, rows, np.array([2]), 1)

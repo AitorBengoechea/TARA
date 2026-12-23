@@ -1,5 +1,7 @@
 """Check the notebook and native test runtime from the mounted checkout."""
 
+from hashlib import file_digest
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,6 +9,7 @@ from tempfile import TemporaryDirectory
 from NCrystal.plugins import browsePlugins
 
 from processing.backends import njoy_processor
+from application.ace_workflow import _runtime_provenance
 
 
 def main():
@@ -22,6 +25,10 @@ def main():
     with TemporaryDirectory() as directory:
         output = Path(directory) / "graphite.endf"
         processor = njoy_processor.NjoyProcessor(njoy_exec=os.environ["TARA_NJOY_EXEC"], temp_dir=directory)
+        with Path(processor.njoy_exec).open("rb") as stream:
+            executable_sha256 = file_digest(stream, "sha256").hexdigest()
+        print(json.dumps({**_runtime_provenance(), "njoy_sha256": executable_sha256},
+                         sort_keys=True))
         processor.execute_leapr(deck, str(output))
         if not output.is_file() or output.stat().st_size == 0:
             raise RuntimeError("NJOY LEAPR produced no thermal scattering table")

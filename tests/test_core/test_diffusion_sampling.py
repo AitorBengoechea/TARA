@@ -270,3 +270,11 @@ def test_diffusion_monte_carlo_retains_v3_draws():
                     actual[index].dynamics.continuous.density_values,
                     spectra[index].density_values,
                 )
+
+
+@pytest.mark.parametrize("index", [True, np.bool_(False), 1.0, "1"])
+def test_material_ensemble_rejects_noninteger_indices(index):
+    ensemble = DiffusionSampler(_model(), _config(), seed=4).generate_ensemble(3)
+    with pytest.raises(TypeError):
+        ensemble[index]
+    assert ensemble[np.int64(1)].dynamics.translation_parameter == ensemble.diffusion_parameters_c[1]

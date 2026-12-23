@@ -7,9 +7,12 @@ serialization; those responsibilities remain in Core, Input/Output and Processin
 from __future__ import annotations
 
 import hashlib
+from importlib.metadata import PackageNotFoundError, distribution
 import json
 from pathlib import Path
 import shutil
+import sys
+import tomllib
 import tempfile
 from typing import Any
 
@@ -321,7 +324,7 @@ def _sample_leapr_material(
     return _prepare_ensemble(config, pdos)
 
 
-def _process_ncrystal(config: AceApplicationConfig, endf_dir: Path):
+def _process_ncrystal(config: AceApplicationConfig, endf_dir: Path, input_hashes=None):
     """Load the NCrystal material and generate its MF7 evaluation ensemble.
 
     Parameters
@@ -350,6 +353,8 @@ def _process_ncrystal(config: AceApplicationConfig, endf_dir: Path):
         name = material['ncrystal_builtin']
         source = Path(folder) / Path(name).name
         source.write_text(NC.createTextData(name).rawData, encoding='utf-8')
+        if input_hashes is not None:
+            input_hashes['ncrystal_builtin'] = _sha256_file(source)
         return _process_ncmat_source(config, source, endf_dir)
 
 
@@ -487,9 +492,55 @@ def _validate_ace_artifacts(result: dict[str, str], output: Path, save_xsdir: bo
                 raise RuntimeError(f'XSDIR entry missing for {sid}: {xsdir}')
 
 
+def _sha256_file(path: Path) -> str:
+    """Hash a file without retaining its bytes in memory."""
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def _input_hashes(config, material, njoy):
+    """Fingerprint the actual resolved input files and NJOY executable."""
+    hashes = {
+        key: _sha256_file(config.path('material', key))
+        for key in ('base_endf_file', 'leapr_file', 'ncmat_file') if key in material
+    }
+    hashes['njoy_executable'] = _sha256_file(njoy)
+    hashes['config'] = _sha256_file(config.file_path)
+    return hashes
+
+
+def _runtime_provenance():
+    """Record installed runtime versions and VCS dependency revisions."""
+    packages = {}
+    for name in ('tara', 'numpy', 'pandas', 'scipy', 'numba', 'joblib', 'spglib',
+                 'ncrystal', 'ncrystal-plugin-Liquids', 'endf-parserpy',
+                 'scikit-learn', 'tables'):
+        try:
+            package = distribution(name)
+        except PackageNotFoundError:
+            packages[name] = None
+        else:
+            entry = {'version': package.version}
+            direct = package.read_text('direct_url.json')
+            if direct:
+                commit = json.loads(direct).get('vcs_info', {}).get('commit_id')
+                if commit:
+                    entry['commit_id'] = commit
+            packages[name] = entry
+    # A checkout can differ from an installed distribution with the same name.
+    project_path = Path(__file__).resolve().parents[1] / 'pyproject.toml'
+    source_version = None
+    if project_path.is_file():
+        with project_path.open('rb') as stream:
+            source_version = tomllib.load(stream)['project']['version']
+    return {'python': sys.version, 'source_package_version': source_version,
+            'packages': packages}
+
+
 def _write_ace_provenance(
     config: AceApplicationConfig, output: Path, material: dict,
     njoy: Path, result: dict[str, str], samples: Any = None,
+    *, input_hashes=None, tapes=None,
 ) -> None:
     """Retain run configuration and input/output provenance after success.
 
@@ -527,11 +578,32 @@ def _write_ace_provenance(
         'sampling_method': config.section('ensemble').get('sampling_method', 'latin_hypercube'),
         'sample_ids': sorted(result),
         'settings': config.sections,
+        'runtime': _runtime_provenance(),
     }
+    if input_hashes is not None:
+        manifest['input_sha256'] = input_hashes
+        manifest['ace_sha256'] = {sid: _sha256_file(path) for sid, path in result.items()}
+    if tapes is not None:
+        elastic_modes = {
+            sid: {'requested': path.requested_elastic_mode,
+                  'effective': path.effective_elastic_mode}
+            for sid, path in tapes.items() if hasattr(path, 'effective_elastic_mode')
+        }
+        if elastic_modes:
+            manifest['solid_elastic_modes'] = elastic_modes
     manifest.update(_sampling_provenance(samples))
-    (output / 'run_manifest.json').write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + '\n', encoding='utf-8'
-    )
+    # Write a complete receipt atomically; an interrupted run must not leave a
+    # partial JSON file masquerading as successful provenance.
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=output,
+                                     prefix='.manifest-', delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(manifest, stream, indent=2, sort_keys=True)
+            stream.write('\n')
+            stream.close()
+            temporary.replace(output / 'run_manifest.json')
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def _sampling_provenance(samples: Any) -> dict[str, Any]:
@@ -591,11 +663,12 @@ def run_ace_workflow(config: AceApplicationConfig) -> dict[str, str]:
     output = config.path('output', 'directory')
     # Invalidate prior provenance before any artifacts can be overwritten.
     (output / 'run_manifest.json').unlink(missing_ok=True)
+    input_hashes = _input_hashes(config, material, njoy)
     endf_dir = output / 'endf'
     if config.backend == 'njoy':
         tapes, samples = _process_njoy(config, endf_dir, njoy)
     else:
-        tapes, samples = _process_ncrystal(config, endf_dir)
+        tapes, samples = _process_ncrystal(config, endf_dir, input_hashes)
 
     # Check that every expected MF7 sample exists before passing the batch to ACE
     # conversion.
@@ -604,10 +677,14 @@ def run_ace_workflow(config: AceApplicationConfig) -> dict[str, str]:
     result = _convert_ace_batch(config, material, njoy, base_endf, output, tapes)
     _require_complete_batch(result, requested_ids, 'ACE')
     _validate_ace_artifacts(result, output, config.section('ace')['save_xsdir'])
-    if hasattr(samples, 'diffusion_parameters_c'):
-        _write_ace_provenance(config, output, material, njoy, result, samples=samples)
-    else:
-        _write_ace_provenance(config, output, material, njoy, result)
+    # Do not publish a successful-run receipt if an input changed mid-run.
+    current_hashes = _input_hashes(config, material, njoy)
+    if any(input_hashes[key] != value for key, value in current_hashes.items()):
+        raise RuntimeError("ACE workflow inputs changed during execution.")
+    _write_ace_provenance(
+        config, output, material, njoy, result, samples=samples,
+        input_hashes=input_hashes, tapes=tapes,
+    )
     return result
 
 
