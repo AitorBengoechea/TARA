@@ -194,7 +194,7 @@ def _mock_endf(monkeypatch, tmp_path: Path, lthr: int):
     sections = {
         str(base): {1: {451: {'ZA': 1001, 'MAT': 125}}},
         str(tsl): {7: {
-            4: {'MAT': 7, 'B': {6: 2}, 'NS': 0},
+            4: {'MAT': 7, 'B': {6: 2}, 'NS': 0, 'ZA': 1001},
             **({2: {'LTHR': lthr}} if lthr else {}),
         }},
     }

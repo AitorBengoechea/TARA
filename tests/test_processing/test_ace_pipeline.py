@@ -200,7 +200,7 @@ def _endf_sections(mat=31, lthr=0):
     dict
         ENDF sections keyed by MF and then MT.
     """
-    sections = {7: {4: {"MAT": mat, "B": {6: 1}, "NS": 0}}}
+    sections = {7: {4: {"MAT": mat, "B": {6: 1}, "NS": 0, "ZA": 6012}}}
     if lthr:
         sections[7][2] = {"LTHR": lthr}
     return sections
@@ -253,6 +253,9 @@ def _mock_parser(mock_parser, base, files, base_za=6012):
         Complete filename-to-ENDF mapping used by the parser mock.
     """
     mapping = {str(base): {1: {451: {"ZA": float(base_za), "MAT": 625}}}}
+    for tape in files.values():
+        if 4 in tape.get(7, {}):
+            tape[7][4]["ZA"] = base_za
     mapping.update(files)
     mock_parser.return_value.parsefile.side_effect = lambda path: mapping[path]
     return mapping

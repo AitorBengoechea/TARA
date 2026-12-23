@@ -35,9 +35,91 @@ from common.validation import (
 from core.data.input_pdos import PhononSpectra
 from input_output.ncrystal.liquids import load_liquid_ncmat
 from processing.backends.ncmat_isolation import isolate_ncmat_dyninfo, normalize_active_species
+from processing.validators.endf_validator import EndfValidator, ValidatedTslPath
 
 
 MIN_NCRYSTAL_VDOS_ENERGY_EV = 1.0e-5
+
+
+def select_solid_endf_component(
+    summary: dict,
+    output_dir: Path,
+    ncmat_cfg: str,
+    expected_atom_label: Optional[str] = None,
+) -> Tuple[Path, int]:
+    """Resolve one native solid tape against the converter and material.
+
+    Parameters
+    ----------
+    summary : dict
+        Public NCrystal ncmat2endf output summary.
+    output_dir : Path
+        Private directory used for this conversion.
+    ncmat_cfg : str
+        Exact intact material configuration passed to the converter.
+    expected_atom_label : str, optional
+        Exact natural-element label. Omission is valid only for a
+        monoatomic material.
+
+    Returns
+    -------
+    tuple of Path and int
+        Selected converter output and expected natural-element ENDF ZA.
+
+    Raises
+    ------
+    ValueError
+        Unsupported or ambiguous component, inconsistent summary, or unsafe
+        or missing output. Actual ENDF identity is checked by EndfValidator.
+    """
+    composition = {}
+    for fraction, atom in NC.createInfo(ncmat_cfg).composition:
+        label = atom.elementName()
+        if not atom.isNaturalElement() or label in composition:
+            raise ValueError(f"Unsupported or ambiguous native component: {label!r}")
+        composition[label] = (fraction, 1000 * atom.Z())
+
+    if expected_atom_label is None:
+        if len(composition) != 1:
+            raise ValueError("An explicit atom label is required for a compound")
+        expected_atom_label = next(iter(composition))
+    if expected_atom_label not in composition:
+        raise ValueError(f"Unknown native component: {expected_atom_label!r}")
+
+    records = summary.get("files") if isinstance(summary, dict) else None
+    if not isinstance(records, list) or not records:
+        raise ValueError("Missing or invalid ncmat2endf files summary")
+
+    paths = {}
+    filenames = set()
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("Invalid ncmat2endf component record")
+        component = record.get("component")
+        if (not isinstance(component, str) or component not in composition
+                or component in paths):
+            raise ValueError(f"Unexpected or duplicate converter component: {component!r}")
+        fraction = record.get("fraction")
+        if (type(fraction) not in (int, float)
+                or fraction != composition[component][0]):
+            raise ValueError(f"Converter fraction mismatch for {component!r}")
+
+        filename = record.get("file")
+        if (not isinstance(filename, str) or Path(filename).name != filename
+                or "/" in filename or "\\" in filename
+                or Path(filename).suffix != ".endf" or filename in filenames):
+            raise ValueError(f"Unsafe or duplicate converter filename: {filename!r}")
+        path = output_dir / filename
+        if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+            raise ValueError(f"Missing, unsafe or empty converter tape: {filename!r}")
+        paths[component] = path
+        filenames.add(filename)
+
+    if set(paths) != set(composition):
+        raise ValueError("Converter component summary does not match native composition")
+    if {path.name for path in output_dir.glob("*.endf")} != filenames:
+        raise ValueError("Converter ENDF files do not match the component summary")
+    return paths[expected_atom_label], composition[expected_atom_label][1]
 
 
 @dataclass(frozen=True)
@@ -1051,11 +1133,12 @@ class NcrystalProcessor:
         elastic_mode: str = "mixed",
         *,
         expected_atom_label: Optional[str] = None,
-    ) -> None:
-        """Generate a persistent ENDF MF7 tape with ``ncmat2endf``.
+        return_validated_path: bool = False,
+    ) -> Optional[ValidatedTslPath]:
+        """Generate and validate one persistent native solid ENDF MF7 tape.
 
-        This public Processing API is intentionally preserved so existing
-        orchestrators and pipelines continue to work unchanged.
+        The exact component record is selected; an omitted label is supported
+        for monoatomic materials only. Existing destinations are not replaced.
 
         Parameters
         ----------
@@ -1070,12 +1153,20 @@ class NcrystalProcessor:
         elastic_mode : str, default="mixed"
             NCrystal elastic-mode setting.
         expected_atom_label : str, optional
-            Require this element in the converter output summary before copying
-            the tape. Does not change the existing output-file selection.
+            Select this exact natural-element component.
+        return_validated_path : bool, default=False
+            Return the validated path to a workflow that can reuse the
+            strict parsing evidence.
+
+        Returns
+        -------
+        ValidatedTslPath or None
+            String-compatible validated output path when requested, otherwise
+            None as in the original API.
         """
         ncmat_path = Path(ncmat_filepath)
-        # Keep the legacy solid/mock API intact: test doubles may supply a
-        # virtual filename. Only inspect the actual file when it exists.
+        # NCrystal also accepts virtual material filenames. Only inspect an
+        # on-disk input here for the liquid-plugin guard.
         if ncmat_path.is_file() and "@CUSTOM_LIQUIDS" in ncmat_path.read_text(encoding="utf-8"):
             raise UnsupportedLiquidAceExport(
                 "Plugin liquid scattering cannot be exported by the solid ncmat2endf path."
@@ -1086,7 +1177,14 @@ class NcrystalProcessor:
 
         # Scope backend scratch data to a workspace that will be removed after execution.
         with tempfile.TemporaryDirectory() as tmp_dir:
+            created = False
+            succeeded = False
             try:
+                if target_path.exists() or target_path.is_symlink():
+                    raise FileExistsError(f"ENDF destination already exists: {target_path}")
+                if (not isinstance(material_name, str)
+                        or "/" in material_name or "\\" in material_name):
+                    raise ValueError(f"Unsafe ENDF material name: {material_name!r}")
                 # Delegate thermal-scattering ENDF production to the supported NCrystal
                 # conversion interface.
                 summary = ncmat2endf.ncmat2endf(
@@ -1098,28 +1196,33 @@ class NcrystalProcessor:
                     verbosity=0,
                 )
 
-                if expected_atom_label is not None:
-                    # Preserve the element check previously provided by the
-                    # preliminary NuclearData.elements[target_lbl] lookup.
-                    if expected_atom_label not in {
-                        item["component"] for item in summary["files"]
-                    }:
-                        raise KeyError(expected_atom_label)
+                generated_file, expected_za = select_solid_endf_component(
+                    summary, Path(tmp_dir), ncmat_cfg, expected_atom_label,
+                )
+                # Exclusive creation also protects a destination appearing
+                # after the initial check. Only clean up a file we created.
+                with generated_file.open("rb") as source, target_path.open("xb") as target:
+                    created = True
+                    shutil.copyfileobj(source, target)
 
-                generated_file = Path(tmp_dir) / f"{material_name}.endf"
-                if not generated_file.exists():
-                    endf_files = list(Path(tmp_dir).glob("*.endf"))
-                    if not endf_files:
-                        raise FileNotFoundError(
-                            "ncmat2endf executed but failed to write the ENDF tape."
-                        )
-                    generated_file = endf_files[0]
-
-                shutil.copy(str(generated_file), str(target_path))
+                validator = EndfValidator(retain_metadata=return_validated_path)
+                if not validator.validate_sab_tape(str(target_path), expected_za=expected_za):
+                    raise ValueError(
+                        f"Generated ENDF is invalid or has the wrong component ZA "
+                        f"(expected {expected_za}): {target_path}"
+                    )
+                verified = None
+                if return_validated_path:
+                    verified = validator.validated_path or ValidatedTslPath(str(target_path))
+                succeeded = True
+                return verified
             except Exception as exc:
                 raise RuntimeError(
                     f"NCrystal ENDF generation failed: {str(exc)}"
                 ) from exc
+            finally:
+                if created and not succeeded:
+                    target_path.unlink(missing_ok=True)
 
     def create_native_scattering_state(
         self, ncmat_filepath: str, temperature: float, *,

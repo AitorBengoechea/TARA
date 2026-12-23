@@ -191,34 +191,38 @@ def test_ncrystal_processor_cleans_analysis_file_when_loading_fails(tmp_path):
     assert not list(tmp_path.glob("pdos_2_*.ncmat"))
 
 
+@patch("processing.backends.ncrystal_processor.EndfValidator")
+@patch("processing.backends.ncrystal_processor.NC.createInfo")
 @patch("processing.backends.ncrystal_processor.ncmat2endf.ncmat2endf")
-def test_ncrystal_processor_persistent_sab_generation(mock_ncmat2endf, tmp_path):
-    """Test that the existing persistent Processing ENDF API remains supported."""
-    def fake_ncmat2endf(*args, **kwargs):
-        """Provide a deterministic test substitute for ncmat2endf.
+def test_ncrystal_processor_persistent_sab_generation(
+    mock_ncmat2endf, mock_info, mock_validator, tmp_path,
+):
+    """The original persistent API still delegates virtual sources to NCrystal."""
+    atom = SimpleNamespace(
+        elementName=lambda: "C", Z=lambda: 6, isNaturalElement=lambda: True,
+    )
+    mock_info.return_value.composition = [(1.0, atom)]
 
-        Parameters
-        ----------
-        *args : Any
-            Positional arguments forwarded to the wrapped function.
-        **kwargs : Any
-            Additional options accepted by the current interface.
-        """
-        outdir = Path(kwargs["outdir"])
-        (outdir / f"{kwargs['material_name']}.endf").write_text("dummy thermal scattering data")
+    def fake_ncmat2endf(**kwargs):
+        filename = f"{kwargs['material_name']}.endf"
+        (Path(kwargs["outdir"]) / filename).write_text("dummy thermal scattering data")
+        return {"files": [{"component": "C", "fraction": 1.0, "file": filename}]}
 
     mock_ncmat2endf.side_effect = fake_ncmat2endf
+    mock_validator.return_value.validate_sab_tape.return_value = True
     out_file = tmp_path / "final_sab.endf"
-    processor = NcrystalProcessor()
-
-    processor.generate_sab_tape(
+    result = NcrystalProcessor().generate_sab_tape(
         ncmat_filepath="dummy.ncmat",
         material_name="dummy_mat",
         temperature=296.0,
         output_endf_path=str(out_file),
     )
 
+    assert result is None
     assert out_file.read_text() == "dummy thermal scattering data"
+    mock_validator.return_value.validate_sab_tape.assert_called_once_with(
+        str(out_file), expected_za=6000,
+    )
 
 
 @patch("processing.backends.ncrystal_processor.ncmat2endf.ncmat2endf")
